@@ -48,14 +48,14 @@ def test_dashboard_has_accessible_shared_filters_and_all_tabs():
     assert 'document.hidden' in app
 
 
-def test_remote_content_never_enters_html_and_get_routes_are_allowlisted():
+def test_remote_content_never_enters_html_or_new_get_routes():
     app = (VIEWS / "app.js").read_text(encoding="utf-8")
     helper = (VIEWS / "dashboard.js").read_text(encoding="utf-8")
     for text in (app, helper):
         assert not re.search(r"\.(?:innerHTML|outerHTML)\s*=|insertAdjacentHTML|document\.write\(", text)
         assert not re.search(r"\b(?:eval|fetch)\s*\(", text)
     routes = re.findall(r'apiGet\("([^\"]+)"', app)
-    assert routes and set(routes) == {"stats", "host_usage"}
+    assert routes and set(routes) == {"stats"}
     assert 'api.apiPost("prices", { prices: prices })' in app
     assert 'api.apiPost("reset", {})' in app
     assert "toISOString()" in helper
@@ -165,29 +165,19 @@ def test_refined_state_controls_and_old_script_targets_exist():
     assert re.search(r'id="app-feedback"[^>]*role="status"[^>]*aria-live="polite"', html)
 
 
-def test_overview_prioritizes_the_live_brief_and_trend_without_losing_metrics():
+def test_four_primary_metrics_and_separate_secondary_performance():
     html = (VIEWS / "index.html").read_text(encoding="utf-8")
     css = (VIEWS / "style.css").read_text(encoding="utf-8")
-    overview = html.split('id="tab-stats"', 1)[1].split('id="tab-analysis"', 1)[0]
-    brief = re.search(r'<header[^>]*>(.*?)</header>', overview, re.S)
-    assert brief is not None, "the overview needs a live summary ahead of the chart"
-    live_summary = re.search(
-        r'<(?P<tag>\w+)\b(?=[^>]*role="status")(?=[^>]*aria-live="polite")(?=[^>]*aria-atomic="true")[^>]*>'
-        r'(?P<body>.*?)</(?P=tag)>', brief.group(1), re.S
-    )
-    assert live_summary is not None
-    for key in ("usage-story", "usage-story-meta"):
-        assert re.search(r'id="' + key + r'"[^>]*>\s*</', live_summary.group('body')), key
-    breakdown = re.search(r'(<details[^>]*class="[^"]*\busage-breakdown\b[^"]*"[^>]*>)(.*?)</details>', overview, re.S)
-    assert breakdown is not None
-    assert not re.search(r'\bopen(?:\s|=|>)', breakdown.group(1))
-    assert brief.end() < overview.index('id="chart"') < breakdown.start()
-    assert "非账单" in breakdown.group(2)
+    workbench = html.split('class="overview-grid panel workbench"', 1)[1]
+    assert workbench.index('class="workbench-head"') < workbench.index('class="kpis"') < workbench.index('id="chart"')
+    primary = workbench.split('class="kpis"', 1)[1].split('</div>', 1)[0]
+    assert "非账单" in primary
+    assert primary.count('<article class="kpi') == 4
     for key in ("total", "calls", "cost", "success"):
-        assert 'id="kpi-' + key + '"' in breakdown.group(2)
+        assert 'id="kpi-' + key + '"' in primary
     for key in ("tps", "cache"):
-        assert 'id="kpi-' + key + '"' not in breakdown.group(2)
-        assert 'id="kpi-' + key + '"' in overview
+        assert 'id="kpi-' + key + '"' not in primary
+        assert 'id="kpi-' + key + '"' in html
     assert 'class="panel performance-panel"' in html
     assert 'class="distribution-layout"' in html and 'class="metrics performance-metrics"' in html
     assert '--canvas:#f8fafc' in css and '--accent-soft:#e9eefc' in css
@@ -202,19 +192,6 @@ def test_empty_details_use_an_action_instead_of_an_empty_wide_table():
         assert re.search(r'id="' + key + r'"[^>]*hidden', html)
     assert re.search(r'<button[^>]*id="events-enable-details"', html)
     assert re.search(r'<button[^>]*id="performance-enable-details"[^>]*hidden', html)
-
-
-def test_host_requests_use_a_separate_collapsed_and_accessible_disclosure():
-    html = (VIEWS / "index.html").read_text(encoding="utf-8")
-    events = html.split('id="tab-events"', 1)[1].split('id="tab-prices"', 1)[0]
-    host = re.search(r'(<details id="host-usage"[^>]*>)(.*?)</details>', events, re.S)
-    assert host is not None and not re.search(r'\bopen(?:\s|=|>)', host.group(1))
-    body = host.group(2)
-    assert '<summary>AstrBot 宿主请求</summary>' in body
-    assert '不受全局筛选影响，不并入插件统计或 CSV 导出' in body
-    assert re.search(r'id="host-usage-status"[^>]*role="status"[^>]*aria-live="polite"', body)
-    assert re.search(r'id="host-usage-scroll"[^>]*role="region"[^>]*tabindex="0"[^>]*hidden', body)
-    assert not re.search(r'id="(?:export-events|events-pager|page-size|event-columns)"', body)
 
 
 def test_price_scope_and_catalog_have_explicit_controls_without_nested_vertical_scroll():

@@ -130,16 +130,20 @@ def test_view_calls_the_route_that_is_registered():
     Bridge 会把 apiGet 打到 /<插件名>/<名字>，所以两边各写一次这个名字 ——
     改了一处没改另一处就是取不到数。
     """
-    registered = set()
-    for call in ast.walk(TREE):
-        if not isinstance(call, ast.Call) or getattr(call.func, "attr", "") != "register_web_api":
-            continue
-        path, _, methods = call.args[:3]
-        if "GET" in ast.literal_eval(methods):
-            assert isinstance(path, ast.JoinedStr)
-            registered.add(path.values[-1].value.lstrip("/"))
-    called = set(re.findall(r'apiGet[(] *"([^"]*)"', VIEW_JS))
-    assert called == registered == {"stats", "host_usage"}, (called, registered)
+    marker = 'f"/{PLUGIN_NAME}/'
+    index = MAIN_TEXT.find(marker)
+    assert index >= 0, "main.py 里找不到注册的视图路由"
+    tail = MAIN_TEXT[index + len(marker):]
+    route = re.match(r"\w+", tail).group(0)
+    # 必须是**每一处**都对：只看"存在一个对的"会漏掉新增的调用点 ——
+    # 加了调用日志面板之后，改坏其中一个名字，presence 检查照样过。
+    called = set(re.findall(r'apiGet\(\s*"([^"]*)"', VIEW_JS))
+    assert called == {route}, (
+        f"后端注册了 {route}，app.js 里调的是 {sorted(called)}",
+    )
+    assert f'apiGet("{route}"' in VIEW_JS, (
+        f"后端注册了 {route}，但 app.js 里没有 apiGet"
+    )
 
 
 def test_verify_doc_cites_real_tests():
@@ -170,7 +174,7 @@ def _install_manifest():
 
 def test_install_manifest_has_runtime_sources_and_no_development_materials():
     files = _install_manifest()
-    required = {"main.py", "host_usage.py", "event_store.py", "price_catalog.py", "patch.py", "stats.py", "store.py", "attribute.py", "log_tail.py",
+    required = {"main.py", "event_store.py", "price_catalog.py", "patch.py", "stats.py", "store.py", "attribute.py", "log_tail.py",
                 "views/usage/index.html", "views/usage/app.js", "views/usage/dashboard.js", "views/usage/style.css", "LICENSE", "THIRD_PARTY_NOTICES.md"}
     assert required <= set(files)
     assert len(files) == len(set(files))
