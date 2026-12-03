@@ -70,6 +70,17 @@
   }
   function dateText(seconds) { return H.known(seconds) ? new Date(seconds * 1000).toLocaleString() : "—"; }
   function palette(index) { return "var(--series-" + (index % 6 + 1) + ")"; }
+  function renderStory(o) {
+    var story = H.known(o.tokens) ? "共使用 " + H.fmt(o.tokens, 0) + " Token" : "Token 用量未提供";
+    var parts = H.components(o);
+    if (o.tokens > 0 && parts.every(function (p) { return H.known(p.value); }) &&
+        parts.reduce(function (sum, p) { return sum + p.value; }, 0) === o.tokens)
+      story += "，其中缓存读取占 " + H.percent(o.input_cached / o.tokens);
+    $("usage-story").textContent = story;
+    var coverage = H.known(o.priced_calls) && H.known(o.unpriced_calls), count = coverage ? o.priced_calls + o.unpriced_calls : null;
+    var cost = coverage && o.priced_calls === 0 && o.unpriced_calls > 0 ? "未计价" : H.known(o.estimated_cost) ? "估算 " + H.moneyShort(o.estimated_cost) + "（非账单）" : "暂无费用估算";
+    $("usage-story-meta").textContent = (H.known(o.calls) ? H.fmt(o.calls, 0) + " 次请求" : "请求数未提供") + " · " + cost + (count > 0 ? " · 已计价 " + H.fmt(o.priced_calls, 0) + " / " + H.fmt(count, 0) + " 次" : coverage ? "" : " · 计价覆盖未知");
+  }
   function renderKpis(o) {
     $("kpi-calls").textContent = H.fmt(o.calls, 0);
     $("kpi-calls-sub").textContent = "成功 " + H.fmt(o.success, 0) + " · 失败 " + H.fmt(o.failed, 0) + " · 取消 " + H.fmt(o.canceled, 0);
@@ -91,6 +102,25 @@
     var noSamples = !o.tps_samples && !o.latency_samples;
     $("performance-enable-details").hidden = !(noSamples && collection.detail_enabled === false);
     if (noSamples && collection.detail_enabled === false) $("kpi-tps-sub").textContent = "开启调用明细后记录性能样本";
+  }
+  function bucketWindow(points, i) {
+    var stamp = points[i].timestamp, step = { day: 86400, hour: 3600, "30m": 1800 }[state.data.granularity];
+    if (!H.known(stamp) || !step) return null;
+    // Adjacent server timestamps retain the true width of coarsened buckets.
+    if (i + 1 < points.length && H.known(points[i + 1].timestamp)) step = points[i + 1].timestamp - stamp;
+    else if (i && H.known(points[i - 1].timestamp)) step = stamp - points[i - 1].timestamp;
+    var lo = stamp * 1000, hi = (stamp + step) * 1000;
+    if (displayedQuery.start) lo = Math.max(lo, Date.parse(displayedQuery.start));
+    if (displayedQuery.end) hi = Math.min(hi, Date.parse(displayedQuery.end));
+    return lo < hi && Math.max(Math.abs(lo), Math.abs(hi)) <= 8.64e15 ? [new Date(lo), new Date(hi)] : null;
+  }
+  function localInput(d) { return new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 23); }
+  function openBucket(bounds) {
+    if (!bounds || !sameQuery(displayedQuery, H.query(state))) return;
+    state.custom = true; state.start = bounds[0].toISOString(); state.end = bounds[1].toISOString();
+    $("range").value = "custom"; $("custom-range").hidden = false;
+    $("start").value = localInput(bounds[0]); $("end").value = localInput(bounds[1]);
+    showTab("events"); $("tab-events-btn").focus(); changed();
   }
   var chartWidth = 0;
   function renderChart() {
@@ -119,7 +149,8 @@
     // Preserve the full time range. Only very dense selections need local scrolling.
     var wide = (available - left - 15) / chart.points.length < 7;
     var width = wide ? chart.points.length * 14 + left + 15 : available, plotWidth = width - left - 15;
-    $("chart-caption").textContent = wide ? "横向滚动查看完整范围" : "";
+    var windows = chart.points.map(function (_, i) { return bucketWindow(chart.points, i); });
+    $("chart-caption").textContent = [wide && "横向滚动查看完整范围", windows.some(Boolean) && "选择柱子查看该时段的请求明细"].filter(Boolean).join(" · ");
     var canvas = svg("svg", { viewBox: "0 0 " + width + " " + height, class: "chart-svg", role: "group", "aria-label": "Token 堆叠柱图，左右方向键查看时间桶" });
     if (wide) canvas.style.minWidth = width + "px";
     // Each tick and segment uses the same linear scale. Tiny values stay tiny, not a minimum-height floor.
@@ -133,7 +164,7 @@
       var description = point.label + " · " + H.fmt(point.total) + " Token · " + H.fmt(point.calls) + " 次请求";
       if (state.hiddenSeries.size) description += "（仅可见系列 Token；请求数仍为该时间桶全部请求）";
       point.segments.forEach(function (s) { description += "；" + s.label + " " + H.fmt(s.value); });
-      var g = svg("g", { class: "chart-bar", tabindex: index === 0 ? "0" : "-1", role: "img", "aria-label": description });
+      var g = svg("g", { class: "chart-bar", tabindex: index === 0 ? "0" : "-1", role: windows[index] ? "button" : "img", "aria-label": description + (windows[index] ? "；查看该时段的请求明细" : "") });
       g.appendChild(svg("title", {}, description));
       point.segments.forEach(function (s) {
         g.appendChild(svg("rect", { x: left + slot * index + (slot - barWidth) / 2, y: top + plotHeight - (s.offset + s.value) / chart.max * plotHeight,
@@ -141,7 +172,7 @@
       });
       g.appendChild(svg("rect", { x: left + slot * index, y: top, width: slot, height: plotHeight, class: "chart-hit" }));
       function show() { $("chart-detail").textContent = description; }
-      g.addEventListener("focus", show); g.addEventListener("mouseenter", show); g.addEventListener("click", show);
+      g.addEventListener("focus", show); g.addEventListener("mouseenter", show); g.addEventListener("click", function () { if (windows[index]) openBucket(windows[index]); else show(); });
       bars.push(g); canvas.appendChild(g);
       if (index === 0 || index === chart.points.length - 1 || (!narrow && index === Math.floor(chart.points.length / 2))) {
         canvas.appendChild(svg("text", { x: index === 0 ? left : index === chart.points.length - 1 ? width - 15 : left + slot * (index + .5), y: height - 16, "text-anchor": index === 0 ? "start" : index === chart.points.length - 1 ? "end" : "middle" }, point.label.replace(/^\d{4}-/, "")));
@@ -150,6 +181,7 @@
     canvas.addEventListener("keydown", function (ev) {
       var index = bars.indexOf(ev.target), next = index;
       if (index < 0) return;
+      if (windows[index] && (ev.key === "Enter" || ev.key === " ")) { ev.preventDefault(); openBucket(windows[index]); return; }
       if (ev.key === "ArrowRight" || ev.key === "ArrowDown") next = Math.min(bars.length - 1, index + 1);
       else if (ev.key === "ArrowLeft" || ev.key === "ArrowUp") next = Math.max(0, index - 1);
       else if (ev.key === "Home") next = 0; else if (ev.key === "End") next = bars.length - 1; else return;
@@ -271,6 +303,52 @@
     width.addEventListener("change", function () { c.width = Math.max(70, Math.min(600, Number(width.value) || c.width)); width.value = String(c.width); renderEvents(); });
     wrap.appendChild(label); wrap.appendChild(width); $("event-columns").appendChild(wrap);
   });
+  var hostUsageRequested = false, hostUsageLoading = false;
+  function hostName(value, fallback) { return typeof value === "string" && value.trim() ? value : fallback; }
+  function renderHostUsage(payload) {
+    var status = $("host-usage-status"), body = $("host-usage-body");
+    if (payload && payload.available === false && payload.reason === "unsupported") {
+      status.textContent = "当前 AstrBot 版本不提供宿主请求记录。";
+      return;
+    }
+    if (!payload || payload.available !== true || !Array.isArray(payload.rows)) throw new Error("Host request history unavailable");
+    var results = { completed: "已完成", aborted: "中止", error: "出错" };
+    payload.rows.slice(0, 50).forEach(function (item) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) return;
+      var row = el("tr"), model = el("th", "host-usage-model", hostName(item.model, "—"));
+      model.setAttribute("scope", "row"); row.appendChild(model);
+      var result = typeof item.status === "string" && Object.prototype.hasOwnProperty.call(results, item.status) ? results[item.status] : "未知";
+      row.appendChild(el("td", item.status === "aborted" || item.status === "error" ? "event-non-success" : "", result));
+      var timeCell = el("td", "host-usage-time"), stamp = typeof item.created_at === "string" ? Date.parse(item.created_at) : NaN;
+      if (H.known(stamp)) {
+        var time = el("time", "", dateText(stamp / 1000));
+        time.setAttribute("datetime", new Date(stamp).toISOString()); timeCell.appendChild(time);
+      } else timeCell.textContent = "—";
+      row.appendChild(timeCell);
+      row.appendChild(el("td", "", hostName(item.provider_id, "—")));
+      row.appendChild(el("td", "", hostName(item.plugin_id, "未知")));
+      [item.input_other, item.input_cached, item.output].forEach(function (value) {
+        row.appendChild(el("td", "num", H.known(value) && value >= 0 ? H.fmt(value, 0) : "—"));
+      });
+      body.appendChild(row);
+    });
+    $("host-usage-scroll").hidden = !body.children.length;
+    status.textContent = body.children.length ? "显示最近 " + body.children.length + " 条宿主请求记录。" : "AstrBot 暂无宿主请求记录。";
+  }
+  function loadHostUsage() {
+    if (!$("host-usage").open || hostUsageLoading) return;
+    hostUsageRequested = true; hostUsageLoading = true;
+    var refresh = $("host-usage-refresh"), status = $("host-usage-status");
+    refresh.setAttribute("aria-disabled", "true"); status.textContent = "正在读取宿主请求…";
+    $("host-usage-body").textContent = ""; $("host-usage-scroll").hidden = true;
+    return Promise.resolve().then(function () { return api.apiGet("host_usage", {}); }).then(renderHostUsage).catch(function () {
+      status.textContent = "无法读取宿主请求。请用「刷新宿主请求」重试。";
+    }).then(function () {
+      hostUsageLoading = false; refresh.removeAttribute("aria-disabled");
+    });
+  }
+  $("host-usage").addEventListener("toggle", function () { if (!hostUsageRequested) loadHostUsage(); });
+  $("host-usage-refresh").addEventListener("click", loadHostUsage);
   function coverageMessage(message) {
     var rules = [
       ["Daily aggregates and detail contributions differ", "日汇总与明细贡献不一致，负残差已限制为零；请检查数据备份是否来自同一批次。"],
@@ -543,7 +621,7 @@
   }
   function render(data, params) {
     state.data = data; displayedQuery = Object.assign({}, params || H.query(state));
-    renderKpis(data.overview || {}); renderChart(); renderDistribution(data.overview || {}); renderAnalysis(); renderEvents(); renderCoverage(data); renderSettings(data.settings); renderPrices(data); renderOptions(data.options || {});
+    renderStory(data.overview || {}); renderKpis(data.overview || {}); renderChart(); renderDistribution(data.overview || {}); renderAnalysis(); renderEvents(); renderCoverage(data); renderSettings(data.settings); renderPrices(data); renderOptions(data.options || {});
     var summary = rangeText(displayedQuery); $("summary").textContent = summary; $("stats-range-summary").textContent = summary; $("stats-range-summary").setAttribute("title", summary);
   }
   function fetchStats(params, retries, seq) {

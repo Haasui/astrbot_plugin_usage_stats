@@ -7,7 +7,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 FILES = [
-    "__init__.py", "main.py", "attribute.py", "patch.py", "stats.py", "store.py", "event_store.py", "price_catalog.py", "log_tail.py",
+    "__init__.py", "main.py", "attribute.py", "patch.py", "stats.py", "store.py", "event_store.py", "price_catalog.py", "log_tail.py", "host_usage.py",
     "_conf_schema.json", "metadata.yaml", "requirements.txt", "LICENSE", "THIRD_PARTY_NOTICES.md", "README.md", "CHANGELOG.md",
     ".astrbot-plugin/i18n/en-US.json", "views/usage/index.html", "views/usage/style.css", "views/usage/dashboard.js", "views/usage/app.js",
     "docs/README.md", "docs/USAGE.md", "docs/CONFIGURATION.md", "docs/ARCHITECTURE.md",

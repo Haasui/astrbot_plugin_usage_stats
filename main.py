@@ -21,6 +21,7 @@ from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.star import Context, Star, register
 
 from . import store
+from .host_usage import read_host_usage
 from .log_tail import append_log_batch, parse_tail_request, read_call_log
 from .attribute import (
     measure_request,
@@ -45,7 +46,7 @@ from .stats import (
 )
 
 PLUGIN_NAME = "astrbot_plugin_usage_stats"
-VERSION = "1.0.1"
+VERSION = "1.1.0"
 
 STACK_DEPTH_CAP = 40
 MAX_CALL_LOG_TAIL_LINES = 5000
@@ -687,7 +688,10 @@ class UsageStatsPlugin(Star):
             self.context.register_web_api(
                 f"/{PLUGIN_NAME}/settings", self.api_settings, ["POST"], "保存并应用用量采集设置",
             )
-            logger.info(f"[{PLUGIN_NAME}] 已注册视图接口 /{PLUGIN_NAME}/stats、/reset、/prices、/price_sync、/settings")
+            self.context.register_web_api(
+                f"/{PLUGIN_NAME}/host_usage", self.api_host_usage, ["GET"], "查看最近的 AstrBot 上游请求",
+            )
+            logger.info(f"[{PLUGIN_NAME}] 已注册视图接口 /{PLUGIN_NAME}/stats、/reset、/prices、/price_sync、/settings、/host_usage")
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[{PLUGIN_NAME}] 注册视图接口失败，视图页面会取不到数：{exc!r}")
 
@@ -715,6 +719,17 @@ class UsageStatsPlugin(Star):
             f"历史 {result['baseline_plugins']} 个插件，内存 {result['memory_calls']} 次"
         )
         return json_response(result)
+
+    async def api_host_usage(self):
+        """只读展示 AstrBot 原生请求，不读写本插件历史。"""
+        from astrbot.api.web import error_response, json_response, request
+
+        if not getattr(request, "username", None):
+            return error_response("需要登录 Dashboard", status_code=401)
+        response = json_response(await read_host_usage(self.context))
+        if hasattr(response, "headers"):
+            response.headers["Cache-Control"] = "no-store"
+        return response
 
     async def api_stats(self):
         """视图要的数据。?days=N 按天筛选（0 = 全部），?tail=N 取调用日志的尾部。"""
