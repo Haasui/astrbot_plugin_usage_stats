@@ -35,7 +35,11 @@ def test_call_log_has_privacy_and_live_feedback():
 def test_dashboard_has_accessible_shared_filters_and_all_tabs():
     html = (VIEWS / "index.html").read_text(encoding="utf-8")
     app = (VIEWS / "app.js").read_text(encoding="utf-8")
-    for tab in ("stats", "analysis", "events", "prices", "log", "manage"):
+    top = html.split('id="tabs"', 1)[1].split("</nav>", 1)[0]
+    assert re.findall(r'data-section="([a-z]+)"', top) == ["stats", "usage", "requests", "diagnose", "admin"]
+    assert 'id="tab-stats" role="region" aria-labelledby="tab-stats-btn"' in html
+    assert len(re.findall(r'data-route="[a-z]+"', html)) == 19
+    for tab in ("analysis", "events", "prices", "log", "operations", "costs", "manage"):
         assert f'id="tab-{tab}-btn" role="tab"' in html
         assert f'aria-controls="tab-{tab}"' in html
         assert f'id="tab-{tab}" role="tabpanel"' in html
@@ -48,14 +52,14 @@ def test_dashboard_has_accessible_shared_filters_and_all_tabs():
     assert 'document.hidden' in app
 
 
-def test_remote_content_never_enters_html_or_new_get_routes():
+def test_remote_content_never_enters_html_and_get_routes_are_allowlisted():
     app = (VIEWS / "app.js").read_text(encoding="utf-8")
     helper = (VIEWS / "dashboard.js").read_text(encoding="utf-8")
     for text in (app, helper):
         assert not re.search(r"\.(?:innerHTML|outerHTML)\s*=|insertAdjacentHTML|document\.write\(", text)
         assert not re.search(r"\b(?:eval|fetch)\s*\(", text)
     routes = re.findall(r'apiGet\("([^\"]+)"', app)
-    assert routes and set(routes) == {"stats"}
+    assert routes and set(routes) == {"stats", "host_usage", "operations", "insights"}
     assert 'api.apiPost("prices", { prices: prices })' in app
     assert 'api.apiPost("reset", {})' in app
     assert "toISOString()" in helper
@@ -96,7 +100,7 @@ def test_compact_topbar_keeps_native_filters_with_narrow_disclosure():
     html = (VIEWS / "index.html").read_text(encoding="utf-8")
     css = (VIEWS / "style.css").read_text(encoding="utf-8")
     assert '<h1>用量统计</h1>' in html and 'class="workspace-heading"' in html
-    assert html.count('class="icon tab-icon"') == 6
+    assert html.count('class="icon tab-icon"') == 5
     assert "USAGE DASHBOARD" not in html
     assert '<section class="filters"' in html and 'class="filters panel"' not in html
     assert '<select id="range"' in html
@@ -165,25 +169,35 @@ def test_refined_state_controls_and_old_script_targets_exist():
     assert re.search(r'id="app-feedback"[^>]*role="status"[^>]*aria-live="polite"', html)
 
 
-def test_four_primary_metrics_and_separate_secondary_performance():
+def test_overview_prioritizes_the_live_brief_and_trend_without_losing_metrics():
     html = (VIEWS / "index.html").read_text(encoding="utf-8")
     css = (VIEWS / "style.css").read_text(encoding="utf-8")
-    workbench = html.split('class="overview-grid panel workbench"', 1)[1]
-    assert workbench.index('class="workbench-head"') < workbench.index('class="kpis"') < workbench.index('id="chart"')
-    primary = workbench.split('class="kpis"', 1)[1].split('</div>', 1)[0]
-    assert "非账单" in primary
-    assert primary.count('<article class="kpi') == 4
+    overview = html.split('id="tab-stats"', 1)[1].split('id="tab-analysis"', 1)[0]
+    brief = re.search(r'<header[^>]*>(.*?)</header>', overview, re.S)
+    assert brief is not None, "the overview needs a live summary ahead of the chart"
+    live_summary = re.search(
+        r'<(?P<tag>\w+)\b(?=[^>]*role="status")(?=[^>]*aria-live="polite")(?=[^>]*aria-atomic="true")[^>]*>'
+        r'(?P<body>.*?)</(?P=tag)>', brief.group(1), re.S
+    )
+    assert live_summary is not None
+    for key in ("usage-story", "usage-story-meta"):
+        assert re.search(r'id="' + key + r'"[^>]*>\s*</', live_summary.group('body')), key
+    breakdown = re.search(r'(<details[^>]*class="[^"]*\busage-breakdown\b[^"]*"[^>]*>)(.*?)</details>', overview, re.S)
+    assert breakdown is not None
+    assert not re.search(r'\bopen(?:\s|=|>)', breakdown.group(1))
+    assert brief.end() < overview.index('id="chart"') < breakdown.start()
+    assert "非账单" in breakdown.group(2)
     for key in ("total", "calls", "cost", "success"):
-        assert 'id="kpi-' + key + '"' in primary
+        assert 'id="kpi-' + key + '"' in breakdown.group(2)
     for key in ("tps", "cache"):
-        assert 'id="kpi-' + key + '"' not in primary
-        assert 'id="kpi-' + key + '"' in html
+        assert 'id="kpi-' + key + '"' not in breakdown.group(2)
+        assert 'id="kpi-' + key + '"' in overview
     assert 'class="panel performance-panel"' in html
     assert 'class="distribution-layout"' in html and 'class="metrics performance-metrics"' in html
-    assert '--canvas:#f8fafc' in css and '--accent-soft:#e9eefc' in css
-    assert '--canvas:#151c27' in css and '--accent-soft:#2a3a5d' in css
+    assert '--canvas:#f4f6fa' in css and '--accent-soft:#e9eefc' in css
+    assert '--canvas:#101722' in css and '--accent-soft:#2a3a5d' in css
     assert "font-variant-numeric:tabular-nums" in css
-    assert "#tab-analysis #table td:first-child { background:var(--canvas);" in css
+    assert "#tab-analysis #table td:first-child { background:var(--surface);" in css
 
 
 def test_empty_details_use_an_action_instead_of_an_empty_wide_table():
@@ -192,6 +206,19 @@ def test_empty_details_use_an_action_instead_of_an_empty_wide_table():
         assert re.search(r'id="' + key + r'"[^>]*hidden', html)
     assert re.search(r'<button[^>]*id="events-enable-details"', html)
     assert re.search(r'<button[^>]*id="performance-enable-details"[^>]*hidden', html)
+
+
+def test_host_requests_use_a_separate_collapsed_and_accessible_disclosure():
+    html = (VIEWS / "index.html").read_text(encoding="utf-8")
+    events = html.split('id="tab-events"', 1)[1].split('id="tab-prices"', 1)[0]
+    host = re.search(r'(<details id="host-usage"[^>]*>)(.*?)</details>', events, re.S)
+    assert host is not None and not re.search(r'\bopen(?:\s|=|>)', host.group(1))
+    body = host.group(2)
+    assert '<summary>AstrBot 宿主请求</summary>' in body
+    assert '不受全局筛选影响，不并入插件统计或 CSV 导出' in body
+    assert re.search(r'id="host-usage-status"[^>]*role="status"[^>]*aria-live="polite"', body)
+    assert re.search(r'id="host-usage-scroll"[^>]*role="region"[^>]*tabindex="0"[^>]*hidden', body)
+    assert not re.search(r'id="(?:export-events|events-pager|page-size|event-columns)"', body)
 
 
 def test_price_scope_and_catalog_have_explicit_controls_without_nested_vertical_scroll():
@@ -244,7 +271,7 @@ def test_release_ui_preserves_scope_and_readable_metric_help():
     assert "overflow-x:auto; max-height:none" in css
     assert not re.search(r"https?://", html.replace('http://www.w3.org/2000/svg', ''))
     version = re.search(r"^version:\s*([0-9.]+)", (ROOT / "metadata.yaml").read_text(encoding="utf-8"), re.M).group(1)
-    assert re.findall(r"[?]v=([0-9.]+)", html) == [version] * 3
+    assert re.findall(r"[?]v=([0-9.]+)", html) == [version] * 11
 
 
 def main() -> None:

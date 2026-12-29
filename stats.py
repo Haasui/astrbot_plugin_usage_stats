@@ -107,6 +107,9 @@ class Call:
     event_id: str = field(default_factory=lambda: str(uuid4()))
     result: str = ""
     ttft_ms: int | None = None
+    # 同一条消息触发的调用共用随机键，不用会话或消息标识；仅明细保存。
+    task_key: str | None = None
+    task_kind: str | None = None
 
     @property
     def model_key(self) -> str:
@@ -450,8 +453,12 @@ def _counter(obj: Any, *paths: tuple[str, ...]) -> int | None:
 
 def reports_cache(response: Any) -> bool:
     """Whether a raw response explicitly reports cache hits, including zero."""
+    return _has_cache_counter(_raw_usage(response))
+
+
+def _has_cache_counter(usage: Any) -> bool:
     return _counter(
-        _raw_usage(response),
+        usage,
         ("prompt_tokens_details", "cached_tokens"),
         ("input_tokens_details", "cached_tokens"),
         ("prompt_cache_hit_tokens",),
@@ -462,18 +469,39 @@ def reports_cache(response: Any) -> bool:
 
 
 def usage_from(raw: Any, response: Any = None) -> Usage:
-    """Copy normalized totals; raw evidence supplies independent detail counters.
+    """Prefer normalized totals, except for an empty OpenAI usage placeholder.
 
     Reasoning is usually part of output and cache writes can be part of input.
     Neither is added to the established three-column total.
     """
     usage = _raw_usage(response)
+    other = int(_value(raw, "input_other") or 0)
     cached = int(_value(raw, "input_cached") or 0)
+    output = int(_value(raw, "output") or 0)
+    if raw is not None and usage is None and not (other or cached or output):
+        # AstrBot 4.30 records choices[0].usage in the request ledger, but its
+        # non-streaming OpenAI parser returns TokenUsage() without top-level usage.
+        completion = _value(response, "raw_completion")
+        choices = _value(completion, "choices")
+        if isinstance(choices, (list, tuple)) and choices:
+            usage = _value(choices[0], "usage")
+            prompt = _counter(usage, ("prompt_tokens",))
+            generated = _counter(usage, ("completion_tokens",))
+            hits = _value(_value(usage, "prompt_tokens_details"), "cached_tokens")
+            if prompt is None or generated is None:
+                return Usage()
+            if hits is not None and (type(hits) is not int or not 0 <= hits <= prompt):
+                return Usage()
+            cached = hits or 0
+            other, output = prompt - cached, generated
+        elif _value(completion, "object") == "response":
+            # The Responses adapter also synthesizes an empty TokenUsage.
+            return Usage()
     return Usage(
-        input_other=int(_value(raw, "input_other") or 0),
+        input_other=other,
         input_cached=cached,
-        output=int(_value(raw, "output") or 0),
-        cache_reported=int(cached > 0 or reports_cache(response)),
+        output=output,
+        cache_reported=int(cached > 0 or _has_cache_counter(usage)),
         reasoning=_counter(
             usage,
             ("completion_tokens_details", "reasoning_tokens"),
@@ -489,6 +517,5 @@ def usage_from(raw: Any, response: Any = None) -> Usage:
             ("prompt_tokens_details", "cache_write_tokens"),
             ("input_tokens_details", "cache_write_tokens"),
         ),
-        # Raw detail metadata alone does not establish normalized input/output totals.
         usage_reported=int(raw is not None),
     )

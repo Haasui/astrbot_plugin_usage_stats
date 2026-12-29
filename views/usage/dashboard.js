@@ -5,7 +5,7 @@
   function fmt(value, digits) {
     return known(value) ? value.toLocaleString("en-US", { maximumFractionDigits: digits === undefined ? 2 : digits }) : "—";
   }
-  function percent(value) { return known(value) ? fmt(value * 100, 1) + "%" : "—"; }
+  function percent(value) { return known(value) ? value.toLocaleString("en-US", { style: "percent", maximumFractionDigits: 1 }) : "—"; }
   function money(value) { return known(value) ? "$" + (value > 0 && value < .000001 ? value.toPrecision(2) : fmt(value, 6)) : "—"; }
   function compact(value) {
     if (!known(value)) return "—";
@@ -34,22 +34,46 @@
     }
     return q;
   }
-  function stacks(timeline, group, hidden) {
+  function usd(value) {
+    if (!known(value) || (value > 0 && value < .000001)) return money(value);
+    return "$" + value.toLocaleString("en-US", { minimumFractionDigits: 6, maximumFractionDigits: 6 });
+  }
+  // The seven-day API returns hours. Combine only adjacent UTC+8 calendar bins,
+  // not browser-local days, and retain the original series for hour drill-down.
+  function daily(timeline, group, measure) {
+    var days = [], field = group === "model" ? "models" : "plugins";
+    timeline.forEach(function (point) {
+      var start = Math.floor((point.timestamp + 28800) / 86400) * 86400 - 28800;
+      var day = days[days.length - 1];
+      if (!day || day.timestamp !== start) {
+        day = { timestamp: start, label: new Date((start + 28800) * 1000).toISOString().slice(0, 10), calls: 0, priced_calls: 0 };
+        day[measure] = null; day[field] = []; days.push(day);
+      }
+      day.calls += point.calls; day.priced_calls += point.priced_calls || 0;
+      if (point.calls && known(point[measure])) day[measure] = (day[measure] || 0) + point[measure];
+      (point[field] || []).forEach(function (item) { day[field].push(item); });
+    });
+    return days;
+  }
+  function stacks(timeline, group, hidden, measure) {
+    measure = measure === "estimated_cost" ? measure : "tokens";
     var field = group === "model" ? "models" : "plugins", totals = new Map(), labels = new Map();
     var points = (timeline || []).map(function (point) {
       var values = new Map();
       (point[field] || []).forEach(function (item) {
-        var key = String(item.key), value = known(item.tokens) ? Math.max(0, item.tokens) : 0;
+        if (!known(item[measure])) return;
+        var key = String(item.key), value = Math.max(0, item[measure]);
         values.set(key, (values.get(key) || 0) + value); labels.set(key, item.label || key);
         totals.set(key, (totals.get(key) || 0) + value);
       });
       // The unsplit total remains visible if the server cannot attribute a bucket.
       var sum = Array.from(values.values()).reduce(function (a, b) { return a + b; }, 0);
-      if (known(point.tokens) && point.tokens > sum) {
-        var rest = "\u0000unattributed"; values.set(rest, point.tokens - sum); labels.set(rest, "未分类");
-        totals.set(rest, (totals.get(rest) || 0) + point.tokens - sum);
+      var delta = point[measure] - sum;
+      if (known(point[measure]) && delta > Math.abs(point[measure]) * 1e-12) {
+        var rest = "\u0000unattributed"; values.set(rest, delta); labels.set(rest, "未分类");
+        totals.set(rest, (totals.get(rest) || 0) + delta);
       }
-      return { label: point.label || "", timestamp: point.timestamp, calls: point.calls, values: values };
+      return { label: point.label || "", timestamp: point.timestamp, calls: point.calls, priced: point.priced_calls, unknown: !!point.calls && !known(point[measure]) && !values.size, values: values };
     });
     var ranked = Array.from(totals.keys()).sort(function (a, b) { return totals.get(b) - totals.get(a) || a.localeCompare(b); });
     if (ranked.length > 6) {
@@ -134,5 +158,5 @@
     var pages = Math.max(1, Math.ceil(filtered.length / size)); page = Math.max(1, Math.min(pages, Math.floor(page || 1)));
     return { rows: filtered.slice((page - 1) * size, page * size), page: page, pages: pages, total: filtered.length, start: filtered.length ? (page - 1) * size + 1 : 0, end: Math.min(page * size, filtered.length) };
   }
-  root.UsageDashboard = { compact: compact, moneyShort: moneyShort, displayLabel: displayLabel, known: known, fmt: fmt, percent: percent, money: money, query: query, stacks: stacks, sorted: sorted, price: price, components: components, manualPrice: manualPrice, quote: quote, pricing: pricing, pricePage: pricePage };
+  root.UsageDashboard = { daily: daily, usd: usd, compact: compact, moneyShort: moneyShort, displayLabel: displayLabel, known: known, fmt: fmt, percent: percent, money: money, query: query, stacks: stacks, sorted: sorted, price: price, components: components, manualPrice: manualPrice, quote: quote, pricing: pricing, pricePage: pricePage };
 })(typeof window !== "undefined" ? window : globalThis);

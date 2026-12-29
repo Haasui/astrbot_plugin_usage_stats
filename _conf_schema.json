@@ -6,6 +6,36 @@
     "type": "bool",
     "default": false
   },
+  "runtime_observation": {
+    "description": "读取宿主运行证据",
+    "hint": "默认关闭。允许「运行诊断」按需读取宿主已有的跟踪、调度与队列信息，不会自动开启 Trace，也不读取消息正文。",
+    "type": "bool", "default": false
+  },
+  "manual_diagnostics": {
+    "description": "允许手动模型实验（可能产生费用）",
+    "hint": "默认关闭。开启后需在「运行诊断 → 模型实验」预览并确认，才会向所选模型发送请求，可能产生费用。",
+    "type": "bool", "default": false
+  },
+  "daily_budget_usd": {
+    "description": "每日预算（USD）",
+    "hint": "按 UTC+8 当天已记录且可计价的调用估算。0 关闭日预算，提醒不会停用模型。",
+    "type": "float", "default": 0.0
+  },
+  "monthly_budget_usd": {
+    "description": "每月预算（USD）",
+    "hint": "按 UTC+8 自然月估算。0 关闭月预算；缺价或缺量时不预测。",
+    "type": "float", "default": 0.0
+  },
+  "budget_warn_percent": {
+    "description": "预算预警比例（%）",
+    "hint": "1 至 100 的整数，达到比例时在页面及开启扫描的插件日志提示。",
+    "type": "int", "default": 80
+  },
+  "balance_monitor": {
+    "description": "允许管理员查询官方渠道余额",
+    "hint": "默认关闭。开启后仅在管理员手动查询时，使用所选 DeepSeek 或 OpenRouter 官方渠道当前密钥向其官方接口查询；不合计、不自动请求。",
+    "type": "bool", "default": false
+  },
   "memory_cap": {
     "description": "内存记录保存阈值",
     "hint": "超过阈值时先尝试保存；成功后清空逐条缓冲，失败保留记录，可暂超阈值。0 表示不限。",
@@ -44,7 +74,7 @@
   },
   "detail_history": {
     "description": "保存调用明细",
-    "hint": "需同时开启用量采集。保存时间、来源、模型、结果、用量和耗时，不保存会话标识、正文或密钥；开启前的调用无法补录明细。",
+    "hint": "需同时启用用量采集。保存时间、来源、模型、结果、用量和耗时，可关联时记录匿名任务键与调用类型。不保存会话标识、正文或密钥，不补录历史。",
     "type": "bool",
     "default": false
   },

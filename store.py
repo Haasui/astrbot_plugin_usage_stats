@@ -11,6 +11,7 @@ import os
 import tempfile
 import time
 from collections import defaultdict
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -274,29 +275,51 @@ def series_for(
     return [days[d] for d in sorted(days)]
 
 
-def load(path: str | Path) -> dict:
-    """读取日汇总，接受旧版本；文件不可读、损坏或格式版本更高时返回空字典。"""
+@dataclass(frozen=True)
+class History:
+    buckets: dict = field(default_factory=dict)
+    checkpoint: str = ""
+    read_only_reason: str = ""
+
+
+def load_history(path: str | Path) -> History:
+    """一次读取日汇总和明细提交证明。只有文件不存在才视为新库。"""
     try:
         raw = json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
+    except FileNotFoundError:
+        return History()
+    except OSError:
+        return History(read_only_reason="unreadable")
+    except (ValueError, RecursionError):
+        return History(read_only_reason="invalid")
     if not isinstance(raw, dict):
-        return {}
-    version = raw.get("version")
-    if isinstance(version, int) and version > FORMAT_VERSION:
-        return {}
+        return History(read_only_reason="invalid")
+    version = raw.get("version", 0)  # 早期日汇总可没有版本号。
+    if type(version) is not int:
+        return History(read_only_reason="invalid")
+    if version > FORMAT_VERSION:
+        return History(read_only_reason="future_version")
     buckets = raw.get("buckets")
-    return buckets if isinstance(buckets, dict) else {}
+    if not isinstance(buckets, dict):
+        return History(read_only_reason="invalid")
+    for days in buckets.values():
+        if not isinstance(days, dict):
+            return History(read_only_reason="invalid")
+        for models in days.values():
+            if not isinstance(models, dict) or not all(isinstance(cell, dict) for cell in models.values()):
+                return History(read_only_reason="invalid")
+    checkpoint = raw.get("event_checkpoint", "")
+    if not isinstance(checkpoint, str) or len(checkpoint) > 128:
+        return History(read_only_reason="invalid")
+    return History(buckets, checkpoint)
+
+
+def load(path: str | Path) -> dict:
+    return load_history(path).buckets
 
 
 def load_checkpoint(path: str | Path) -> str:
-    """Read the detail inclusion proof stored beside daily totals."""
-    try:
-        raw = json.loads(Path(path).read_text(encoding="utf-8"))
-        value = raw.get("event_checkpoint", "") if isinstance(raw, dict) else ""
-        return value if isinstance(value, str) and len(value) <= 128 else ""
-    except (OSError, ValueError):
-        return ""
+    return load_history(path).checkpoint
 
 
 def save(path: str | Path, buckets: dict, event_checkpoint: str = "") -> bool:
@@ -319,6 +342,9 @@ def save(path: str | Path, buckets: dict, event_checkpoint: str = "") -> bool:
         )
         with os.fdopen(handle, "w", encoding="utf-8") as stream:
             json.dump(payload, stream, ensure_ascii=False)
+        # 所有写入（包括 reset）在替换前复查目标，不能用空回退值覆盖原件。
+        if load_history(target).read_only_reason:
+            return False
         os.replace(tmp, target)
         return True
     except (OSError, TypeError, ValueError):

@@ -61,3 +61,20 @@ console.log("Dashboard helper smoke: query/timezones, zero/null, price validatio
 assert.equal(H.compact(286148215), "286.1M"); assert.equal(H.compact(null), "—");
 assert.equal(H.moneyShort(2.848389), "$2.85"); assert.equal(H.money(2.848389), "$2.848389"); assert.notEqual(H.moneyShort(.0000001), "$0");
 assert.equal(H.displayLabel("astrbot_plugin_example", "plugin"), "example"); assert.equal(H.displayLabel("main_agent", "plugin"), "主对话 / 其他"); assert.equal(H.displayLabel("vendor/model", "model"), "vendor/model");
+
+// Monetary stacks use the same UTC+8 day boundaries as the plugin, including a zero-price call.
+{
+  const start = Date.parse("2026-05-01T16:00:00Z") / 1000;
+  const row = (hours, key, usd) => ({timestamp: start + hours * 3600, calls:1, priced_calls:usd === null ? 0 : 1,
+    estimated_cost:usd, plugins:[{key, estimated_cost:usd, tokens:600}]});
+  const data = [row(-1,"missing",null),row(0,"free",0),row(1,"a",0.1),row(2,"a",0.2),row(24,"b",0.0035)];
+  const days = H.daily(data, "plugin", "estimated_cost");
+  assert.deepEqual(Array.from(days, p => p.label), ["2026-05-01","2026-05-02","2026-05-03"]);
+  assert.equal(days[1].timestamp,start); assert.equal(days[0].estimated_cost,null);
+  const paid = H.stacks(days,"plugin",null,"estimated_cost");
+  assert.equal(paid.points[0].unknown,true); assert.equal(paid.points[1].priced,3);
+  assert.deepEqual(Array.from(paid.series, s => s.key),["a","b","free"]);
+  assert.equal(H.usd(paid.max),"$0.300000"); assert.equal(H.usd(paid.series[2].total),"$0.000000");
+  assert.equal(H.usd(null),"—"); assert.notEqual(H.usd(0.00000003),"$0.000000");
+  assert.equal(H.stacks(days,"plugin",new Set(["a"]),"estimated_cost").max,0.0035);
+}

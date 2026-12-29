@@ -50,6 +50,9 @@ class WebSettingsTests(unittest.TestCase):
         sys.modules.pop("astrbot_plugin_usage_stats.main", None)
         cls.host_patch.stop()
     def setUp(self):
+        # These exercise the authenticated business path; JWT contracts are tested separately.
+        self.enterContext(patch("astrbot_plugin_usage_stats.dashboard_access.allow_dashboard_write",
+                                side_effect=lambda context, request: request.username == "admin"))
         self.host = HostConfig({"enabled": False, "detail_history": False, "keep_days": 60, "detail_max_events": 20000, "refresh_interval": 0, "other": "preserved"})
         self.make_plugin(self.host)
     def make_plugin(self, host):

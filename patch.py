@@ -190,8 +190,13 @@ def make_wrapper(record: Callable[..., None], capture_timing: bool = False):
                         ttft = max(0, int((time.monotonic() - started) * 1000))
                     # Never leave a guard active while the consumer is executing.
                     yield chunk
-            except (asyncio.CancelledError, GeneratorExit):
-                outcome = "canceled"
+            except GeneratorExit:
+                # AstrBot stops at the explicit final response and calls aclose()
+                # without requesting StopAsyncIteration. A partial chunk is not final.
+                if _field(last, "is_chunk") is False:
+                    outcome = "success"
+                raise
+            except asyncio.CancelledError:
                 raise
             except BaseException:  # noqa: BLE001
                 outcome = "failed"
@@ -301,4 +306,3 @@ def make_wrapper(record: Callable[..., None], capture_timing: bool = False):
         return plain_wrapper
 
     return factory
-

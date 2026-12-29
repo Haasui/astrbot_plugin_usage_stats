@@ -1,14 +1,20 @@
 {
   "metadata": {
     "display_name": "Usage Stats",
-    "short_desc": "Track text-call token usage, timing and estimated costs by plugin and model.",
-    "desc": "View text-model calls, token usage, and estimated costs by plugin and model. Collection is off by default. Turn it on from the Usage Stats page. Use /usage to view a summary."
+    "short_desc": "Track tokens, latency and estimated costs by plugin and model. Inspect per-message usage and budgets.",
+    "desc": "Check text-model costs and group calls by message. Collection is off by default. Open Usage Stats → Management (管理) → Data Management (数据管理) to enable it. Admins can use /usage for a summary."
   },
   "config": {
     "enabled": {
       "description": "Enable usage collection",
       "hint": "Records text-model calls in the current process. Turning it off preserves existing statistics."
     },
+    "runtime_observation": {"description":"Read host runtime evidence", "hint":"Read existing host metadata on request. Does not enable host tracing or collect messages."},
+    "manual_diagnostics": {"description":"Enable manual model experiments", "hint":"Off by default. Preview and confirm in Runtime Diagnostics → Model Experiments (运行诊断 → 模型实验) before sending a request. Charges may apply."},
+    "daily_budget_usd": {"description":"Daily budget (USD)", "hint":"Estimated from priced calls since UTC+8 midnight. Zero disables alerts; this never stops requests."},
+    "monthly_budget_usd": {"description":"Monthly budget (USD)", "hint":"UTC+8 calendar month. Zero disables alerts. Incomplete pricing disables forecasts."},
+    "budget_warn_percent": {"description":"Budget warning threshold (%)", "hint":"Integer from 1 to 100. Warns in the dashboard and when background scanning is active."},
+    "balance_monitor": {"description":"Allow manual provider balance checks", "hint":"Off by default. Admins can explicitly query a selected official DeepSeek or OpenRouter account using its current key. No automated requests or account totals."},
     "memory_cap": {
       "description": "In-memory save threshold",
       "hint": "Attempts to save when exceeded. Clears the call buffer on success; retains pending calls on failure and may exceed the threshold. 0 disables the threshold."
@@ -35,7 +41,7 @@
     },
     "detail_history": {
       "description": "Store call details",
-      "hint": "Requires usage collection. Stores time, source, model, result, usage and timing, without session identifiers, message bodies or keys. Details cannot be reconstructed for calls made before it was enabled."
+      "hint": "Requires usage collection. Records time, source, model, result, usage, latency, call type and an anonymous task key when available. No message bodies, session IDs or API keys. Earlier calls cannot be reconstructed."
     },
     "detail_max_events": {
       "description": "Call-detail limit",

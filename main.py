@@ -13,6 +13,7 @@ import importlib
 import secrets
 import sys
 import time
+from functools import wraps
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +22,8 @@ from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.star import Context, Star, register
 
 from . import store
+from .cost_report import check_budget, cost_report
+from .host_usage import read_host_usage
 from .log_tail import append_log_batch, parse_tail_request, read_call_log
 from .attribute import (
     measure_request,
@@ -45,7 +48,7 @@ from .stats import (
 )
 
 PLUGIN_NAME = "astrbot_plugin_usage_stats"
-VERSION = "1.0.1"
+VERSION = "1.3.1"
 
 STACK_DEPTH_CAP = 40
 MAX_CALL_LOG_TAIL_LINES = 5000
@@ -56,6 +59,9 @@ MAX_CALL_LOG_READ_BYTES = 8 * 1024 * 1024
 _DEPTH: contextvars.ContextVar[int] = contextvars.ContextVar(
     f"{PLUGIN_NAME}_depth", default=0
 )
+
+
+_MANUAL_EXPERIMENT = contextvars.ContextVar("usage_stats_manual_experiment", default=False)
 
 
 def _scan_call_stack(cap: int = STACK_DEPTH_CAP) -> tuple[list[str], list[Any]]:
@@ -79,6 +85,26 @@ def _scan_call_stack(cap: int = STACK_DEPTH_CAP) -> tuple[list[str], list[Any]]:
             locals_seq.append({})
         frame = frame.f_back
     return modules, locals_seq
+
+
+def _page_api(handler):
+    """Do not let a captured Web callback outlive its own storage."""
+    @wraps(handler)
+    async def guarded(self):
+        if self._stopping:
+            from astrbot.api.web import error_response
+
+            return error_response("用量统计正在重载或已停用，请重新启用插件后刷新页面。", status_code=503)
+        self._web_requests += 1
+        self._web_idle.clear()
+        try:
+            return await handler(self)
+        finally:
+            self._web_requests -= 1
+            if not self._web_requests:
+                self._web_idle.set()
+
+    return guarded
 
 
 @register(PLUGIN_NAME, "Haasui", "按插件归因的模型 token 用量统计", VERSION)
@@ -106,7 +132,12 @@ class UsageStatsPlugin(Star):
         # 保存成功后更新基线并清空 _calls，保持重复保存幂等。
         self._baseline: dict = {}
         self._data_file: Any = None
+        self._history_readonly = ""
         self._refresh_task: asyncio.Task | None = None
+        self._stopping = False
+        self._web_requests = 0
+        self._web_idle = asyncio.Event()
+        self._web_idle.set()
         self._events: Any = None
         self._event_queue: list[Call] = []
         self._event_error = ""
@@ -120,6 +151,10 @@ class UsageStatsPlugin(Star):
         self._settings_revision = secrets.randbits(52)
         self._settings_error = ""
         self._settings_reload_required = False
+        self._diagnostic_service = None
+        self._balance_monitor = None
+        self._budget_logged = set()
+        self._budget_check_after = 0.0
 
     # ------------------------------------------------------------------ 配置
 
@@ -137,6 +172,7 @@ class UsageStatsPlugin(Star):
     async def initialize(self) -> None:
         self._load_history()
         self._open_event_store()
+        self._stopping = False
         self._register_view()
         if not self._cfg("enabled", False):
             logger.info(
@@ -152,15 +188,23 @@ class UsageStatsPlugin(Star):
         self._refresh_task = asyncio.create_task(self._refresh_loop())
 
     async def terminate(self) -> None:
+        if self._stopping:
+            return
+        self._stopping = True
+        self._unregister_view()
+        # A request dispatched before removal can still be waiting for to_thread.
+        await self._web_idle.wait()
         if self._refresh_task is not None:
             self._refresh_task.cancel()
             self._refresh_task = None
         self._save()
         self._flush_call_log()
         self._flush_event_history()
-        if self._events is not None:
+        events, self._events = self._events, None
+        self._event_persistent = False
+        if events is not None:
             try:
-                self._events.close()
+                events.close()
             except Exception:  # noqa: BLE001
                 logger.warning(f"[{PLUGIN_NAME}] 关闭详细统计存储失败")
         restored = self._registry.restore()
@@ -234,6 +278,11 @@ class UsageStatsPlugin(Star):
     ) -> None:
         """一次模型调用的记账。由 patch.py 调用，异常必须自己吞掉。"""
         try:
+            if self._stopping:
+                return
+            if _MANUAL_EXPERIMENT.get():
+                # Visible in the host attempt ledger, excluded from this production-call ledger.
+                return
             if _DEPTH.get() > 0:
                 # 记账回调重入时跳过
                 self._skipped_reentrant += 1
@@ -279,7 +328,15 @@ class UsageStatsPlugin(Star):
                     result = "failed"
                 if response is not None and not _looks_ok(response):
                     result = "failed"
+                task_key = kind = None
+                if self._cfg("detail_history", False):
+                    try:
+                        from .task_cost import current_task_key, task_kind
+                        task_key, kind = current_task_key(), task_kind(shape)
+                    except Exception:  # Missing task context cannot invalidate an otherwise countable call.
+                        pass
                 call = Call(
+                    task_key=task_key, task_kind=kind,
                     plugin=plugin_name,
                     provider_id=provider_id,
                     model=model,
@@ -343,6 +400,9 @@ class UsageStatsPlugin(Star):
                 self._flush_call_log()
                 self._flush_event_history()
                 added = self._hook_providers()
+                if time.monotonic() >= self._budget_check_after:
+                    self._budget_check_after = time.monotonic() + 300
+                    await self._budget_alerts(log=True)
                 if added:
                     logger.info(
                         f"[{PLUGIN_NAME}] 补挂 {len(added)} 处补丁：{', '.join(added)}"
@@ -361,14 +421,12 @@ class UsageStatsPlugin(Star):
 
             self._data_file = Path(get_astrbot_plugin_data_path()) / PLUGIN_NAME / "usage.json"
             self._call_log_path = self._data_file.parent / "calls.log"
-            self._baseline = store.load(self._data_file)
-            self._event_checkpoint = store.load_checkpoint(self._data_file)
-            if not self._baseline and self._data_file.exists() and self._data_file.stat().st_size > 0:
-                # 非空文件无法读出记录时告警，避免将不兼容或损坏误认为没有历史。
-                logger.warning(
-                    f"[{PLUGIN_NAME}] {self._data_file} 有内容但读不出记录"
-                    "（版本比本插件新，或文件损坏）—— 本次只在内存里统计"
-                )
+            history = store.load_history(self._data_file)
+            self._baseline = history.buckets
+            self._event_checkpoint = history.checkpoint
+            self._history_readonly = history.read_only_reason
+            if self._history_readonly:
+                logger.warning(f"[{PLUGIN_NAME}] 历史格式不兼容或不能读取；保留原件，不写入日汇总与明细。")
             if self._baseline:
                 logger.info(
                     f"[{PLUGIN_NAME}] 读回历史：{len(self._baseline)} 个插件，"
@@ -381,6 +439,8 @@ class UsageStatsPlugin(Star):
 
     def _save(self) -> bool:
         """合并基线与待保存调用，裁剪后写盘；保存异常不向调用方抛出。"""
+        if self._history_readonly:
+            return False
         self._flush_event_history()
         if self._data_file is None:
             return False
@@ -428,6 +488,8 @@ class UsageStatsPlugin(Star):
         try:
             from .event_store import EventStore
 
+            if self._history_readonly:
+                raise OSError("日汇总已受保护，禁止修改持久化明细")
             if self._data_file is None:
                 raise OSError("plugin data directory unavailable")
             self._data_file.parent.mkdir(parents=True, exist_ok=True)
@@ -480,11 +542,12 @@ class UsageStatsPlugin(Star):
             logger.warning(f"[{PLUGIN_NAME}] 详细统计写入失败：{exc!r}")
             return False
 
+    @_page_api
     async def api_prices(self):
         """Save an authenticated, bounded manual price table."""
         from astrbot.api.web import error_response, json_response, request
 
-        denied = self._auth_error()
+        denied = self._auth_error(write=True)
         if denied is not None:
             return denied
         if self._events is None or not self._event_persistent:
@@ -506,11 +569,12 @@ class UsageStatsPlugin(Star):
             logger.warning(f"[{PLUGIN_NAME}] 保存价格失败：{exc!r}")
             return error_response("价格保存失败，原价表保持不变", status_code=503)
 
+    @_page_api
     async def api_price_sync(self):
         """Fetch a fixed public reference catalog without sending local model usage."""
         from astrbot.api.web import error_response, json_response, request
 
-        denied = self._auth_error()
+        denied = self._auth_error(write=True)
         if denied is not None:
             return denied
         if self._events is None or not self._event_persistent:
@@ -570,11 +634,12 @@ class UsageStatsPlugin(Star):
         if self._data_file is not None and not self._save():
             self._settings_error = "采集设置已生效；统计数据仍等待保存，请检查存储状态。"
 
+    @_page_api
     async def api_settings(self):
         """Persist explicit settings through the original AstrBotConfig object."""
         from astrbot.api.web import error_response, json_response, request
 
-        denied = self._auth_error()
+        denied = self._auth_error(write=True)
         if denied is not None:
             return denied
         if not self._settings_snapshot()["writable"]:
@@ -583,18 +648,29 @@ class UsageStatsPlugin(Star):
             if len(await request.body()) > 4096:
                 return error_response("设置请求超过上限", status_code=413)
             payload = await request.json()
-            if not isinstance(payload, dict) or set(payload) - {"settings", "revision"}:
+            if not isinstance(payload, dict):
                 raise ValueError("设置请求格式无效")
-            values = payload.get("settings")
-            names = {"enabled", "detail_history", "keep_days", "detail_max_events"}
-            if not isinstance(values, dict) or set(values) != names:
-                raise ValueError("请提交完整的采集设置")
-            for key in ("enabled", "detail_history"):
-                if type(values[key]) is not bool:
-                    raise ValueError("采集开关必须为布尔值")
-            for key, lower, upper in (("keep_days", 0, 3650), ("detail_max_events", 1, 200000)):
-                if type(values[key]) is not int or not lower <= values[key] <= upper:
-                    raise ValueError(f"{key} 必须为 {lower} 至 {upper} 的整数")
+            budget_only = "budget" in payload
+            if budget_only:
+                if set(payload) != {"budget", "revision"}:
+                    return error_response("预算需要独立提交和有效版本", status_code=400)
+                try:
+                    values = check_budget(payload["budget"])
+                except ValueError as exc:
+                    return error_response(str(exc), status_code=400)
+            else:
+                if set(payload) - {"settings", "revision"}:
+                    raise ValueError("设置请求格式无效")
+                values = payload.get("settings")
+                names = {"enabled", "detail_history", "keep_days", "detail_max_events"}
+                if not isinstance(values, dict) or set(values) != names:
+                    raise ValueError("请提交完整的采集设置")
+                for key in ("enabled", "detail_history"):
+                    if type(values[key]) is not bool:
+                        raise ValueError("采集开关必须为布尔值")
+                for key, lower, upper in (("keep_days", 0, 3650), ("detail_max_events", 1, 200000)):
+                    if type(values[key]) is not int or not lower <= values[key] <= upper:
+                        raise ValueError(f"{key} 必须为 {lower} 至 {upper} 的整数")
             revision = payload.get("revision", self._settings_revision)
             if type(revision) is not int:
                 raise ValueError("设置版本无效")
@@ -639,6 +715,10 @@ class UsageStatsPlugin(Star):
                 return error_response("设置保存失败，运行中的配置保持不变", status_code=503)
             self.config = copy.deepcopy(dict(handle))
             self._settings_revision += 1
+            if budget_only:
+                self._budget_logged.clear()
+                self._budget_check_after = 0.0
+                return json_response({"saved": True, "revision": self._settings_revision, "budget": values})
             self._settings_error = ""
             self._settings_reload_required = False
             applied = True
@@ -651,6 +731,17 @@ class UsageStatsPlugin(Star):
                 logger.warning(f"[{PLUGIN_NAME}] 应用Web设置失败：{exc!r}")
             return json_response({"saved": True, "applied": applied,
                 "reload_required": self._settings_reload_required, "settings": self._settings_snapshot()})
+
+    def _unregister_view(self) -> None:
+        # AstrBot 4.30 keeps these bound methods after terminate(). A new instance
+        # may already own the same path, so never remove entries by path alone.
+        routes = getattr(self.context, "registered_web_apis", None)
+        if isinstance(routes, list):
+            routes[:] = [entry for entry in routes if not (
+                isinstance(entry, (tuple, list)) and len(entry) >= 2
+                and getattr(entry[1], "__self__", None) is self
+                and str(entry[0]).startswith(f"/{PLUGIN_NAME}/")
+            )]
 
     def _register_view(self) -> None:
         """注册 WebUI 视图的数据接口。
@@ -687,26 +778,40 @@ class UsageStatsPlugin(Star):
             self.context.register_web_api(
                 f"/{PLUGIN_NAME}/settings", self.api_settings, ["POST"], "保存并应用用量采集设置",
             )
-            logger.info(f"[{PLUGIN_NAME}] 已注册视图接口 /{PLUGIN_NAME}/stats、/reset、/prices、/price_sync、/settings")
+            self.context.register_web_api(
+                f"/{PLUGIN_NAME}/host_usage", self.api_host_usage, ["GET"], "查看最近的 AstrBot 上游请求",
+            )
+            self.context.register_web_api(f"/{PLUGIN_NAME}/operations", self.api_operations, ["GET"], "运行分析：时间窗口及证据覆盖")
+            self.context.register_web_api(f"/{PLUGIN_NAME}/insights", self.api_insights, ["GET"], "按任务、插件和线路分析成本与预算")
+            self.context.register_web_api(f"/{PLUGIN_NAME}/balance", self.api_balance, ["POST"], "管理员手动查询官方渠道余额")
+            self.context.register_web_api(f"/{PLUGIN_NAME}/archive", self.api_archive, ["POST"], "管理已保存的逐日线路档案")
+            self.context.register_web_api(f"/{PLUGIN_NAME}/changebook", self.api_changebook, ["POST"], "管理本地变更标记及聚合快照")
+            self.context.register_web_api(f"/{PLUGIN_NAME}/diagnostics", self.api_diagnostics, ["POST"], "手动预览、确认和评审核验任务")
+            logger.info(f"[{PLUGIN_NAME}] 已注册视图接口 /{PLUGIN_NAME}/stats、/reset、/prices、/price_sync、/settings、/host_usage")
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[{PLUGIN_NAME}] 注册视图接口失败，视图页面会取不到数：{exc!r}")
 
-    @staticmethod
-    def _auth_error() -> Any:
+    def _auth_error(self, *, write: bool = False) -> Any:
         """Protect dashboard data, exports, pricing writes and resets with host login."""
         try:
             from astrbot.api.web import error_response, request
-        except Exception:  # noqa: BLE001
-            return None
-        if not getattr(request, "username", None):
+        except ImportError:
+            raise RuntimeError("Dashboard authentication is unavailable") from None
+        name = getattr(request, "username", None)
+        if not name:
             return error_response("需要登录 Dashboard", status_code=401)
+        if write:
+            from .dashboard_access import allow_dashboard_write
+            if not allow_dashboard_write(self.context, request):
+                return error_response("需要非演示模式的 Dashboard 管理员登录凭证，未执行操作", status_code=403)
         return None
 
+    @_page_api
     async def api_reset(self):
         """视图上的「重置」：清空落盘历史 + 本次运行记录。"""
         from astrbot.api.web import json_response
 
-        denied = self._auth_error()
+        denied = self._auth_error(write=True)
         if denied is not None:
             return denied
         result = self._reset_all()
@@ -716,6 +821,272 @@ class UsageStatsPlugin(Star):
         )
         return json_response(result)
 
+    @staticmethod
+    def _operations_days(value):
+        if str(value) not in {"1", "7", "30"}:
+            raise ValueError("时间范围只支持 1、7 或 30 天")
+        return int(value)
+
+    async def _usage_analysis(self, days):
+        from .host_usage import read_usage_analysis
+        prices = await asyncio.to_thread(self._events.price_rows) if self._events is not None else ()
+        return await read_usage_analysis(self.context, days, prices=prices)
+
+    def _budget_rules(self):
+        return check_budget({
+            "daily_budget_usd": self._cfg("daily_budget_usd", 0.0),
+            "monthly_budget_usd": self._cfg("monthly_budget_usd", 0.0),
+            "budget_warn_percent": self._cfg("budget_warn_percent", 80),
+        })
+
+    async def _read_costs(self, query):
+        if self._events is None:
+            raise RuntimeError("cost storage unavailable")
+        now = time.time()
+        covered = self._covered_event_ids | {call.event_id for call in self._calls}
+        rules = self._budget_rules() if query.get("view") == "budget" else None
+        data = await asyncio.to_thread(cost_report, self._events, self._view_days(), covered, query, now, rules)
+        data["coverage"] = {"enabled": bool(self._cfg("enabled", False)),
+                            "details": bool(self._cfg("detail_history", False)),
+                            "persistent": self._event_persistent, "pending": len(self._event_queue),
+                            "dropped": self._event_dropped, "retention_days": self._cfg("keep_days", 60)}
+        return data
+
+    async def _budget_alerts(self, *, log=False) -> tuple[list[str], dict | None]:
+        """Return alerts and progress from the same opt-in, local budget report."""
+        try:
+            rules = self._budget_rules()
+            if not (rules["daily_budget_usd"] or rules["monthly_budget_usd"]):
+                return [], None
+            data = await self._read_costs({"view": "budget"})
+            report = data["report"]
+            alerts = report["alerts"]
+            if log:
+                date = data["scope"]["end"][:10]
+                active = set()
+                for item in alerts:
+                    code = item["code"]
+                    key = (date if code.startswith("day:") else date[:7], code)
+                    active.add(key)
+                    if key not in self._budget_logged:
+                        logger.warning(f"[{PLUGIN_NAME}] {item['text']}（插件估算，非账单）")
+                self._budget_logged = active
+            progress = {key: report[key] for key in ("day", "month", "rules")}
+            return [item["text"] for item in alerts], progress
+        except Exception:  # Never block stats, recording or provider refresh for an alert.
+            return ["无法核算预算，请检查预算设置与统计存储。"], None
+
+    @_page_api
+    async def api_insights(self):
+        from astrbot.api.web import error_response, json_response, request
+
+        denied = self._auth_error()
+        if denied is not None:
+            return denied
+        query = {k: request.query.get(k) for k in ("view", "days", "page", "order", "task_key", "plugin", "kind")
+                 if request.query.get(k) is not None}
+        try:
+            revision = self._settings_revision
+            self._flush_event_history()
+            data = await self._read_costs(query)
+            if data["view"] == "anomalies":
+                from .host_usage import read_failed_attempts
+
+                try:
+                    prices = await asyncio.to_thread(self._events.price_rows)
+                    data["report"]["upstream"] = await read_failed_attempts(self.context, data["scope"], prices)
+                except Exception:
+                    data["report"]["upstream"] = {"available": False, "reason": "error"}
+            if data["view"] == "budget":
+                data.update(revision=revision, writable=self._settings_snapshot()["writable"])
+            response = json_response(data)
+            if hasattr(response, "headers"):
+                response.headers["Cache-Control"] = "no-store"
+            return response
+        except (ValueError, TypeError):
+            return error_response("成本查询条件或预算配置无效", status_code=400)
+        except Exception:
+            return error_response("无法读取成本数据，请检查统计存储", status_code=503)
+
+    @_page_api
+    async def api_balance(self):
+        from astrbot.api.web import error_response, json_response, request
+
+        denied = self._auth_error(write=True)
+        if denied is not None:
+            return denied
+        try:
+            if len(await request.body()) > 1024:
+                return error_response("请求超过上限", status_code=413)
+            body = await request.json()
+            read_only = body == {"action": "snapshot"}
+            if not read_only and not (isinstance(body, dict) and set(body) == {"action", "provider_id"}
+                                      and body["action"] == "refresh" and isinstance(body["provider_id"], str)
+                                      and 0 < len(body["provider_id"]) <= 128):
+                return error_response("请选择有效的渠道", status_code=400)
+            if self._cfg("balance_monitor", False) is not True:
+                if not read_only:
+                    return error_response("余额查询已关闭，未请求供应商", status_code=403)
+                data = {"enabled": False, "providers": []}
+            else:
+                if self._balance_monitor is None:
+                    from .provider_balance import BalanceMonitor
+                    self._balance_monitor = BalanceMonitor(self.context)
+                monitor = self._balance_monitor
+                data = await monitor.snapshot() if read_only else await monitor.refresh(body["provider_id"])
+                data = {**data, "enabled": True}
+            response = json_response(data)
+            if hasattr(response, "headers"):
+                response.headers["Cache-Control"] = "no-store"
+            return response
+        except Exception:  # Never return credential, endpoint or provider response details.
+            return error_response("余额读取失败，请检查官方渠道配置", status_code=503)
+
+    async def _reconciliation(self, window):
+        from .reconciliation import read_host_totals
+
+        host = await read_host_totals(self.context, window)
+        plugin = {"available": False}
+        if self._events is not None:
+            try:
+                covered = self._covered_event_ids | {call.event_id for call in self._calls}
+                plugin = await asyncio.to_thread(self._events.reconciliation_totals, window, self._view_days(), covered)
+                plugin["enabled"] = bool(self._cfg("enabled", False))
+                plugin["pending"] = len(self._event_queue)
+            except Exception:  # Keep the host breakdown usable if the plugin store is unavailable.
+                logger.warning(f"[{PLUGIN_NAME}] 无法读取对账时段内的插件总览")
+        return {"window": window, "host": host, "plugin": plugin}
+
+    @_page_api
+    async def api_operations(self):
+        from astrbot.api.web import error_response, json_response, request
+        from .runtime_observer import read_runtime
+        if not getattr(request, "username", None):
+            return error_response("需要登录 Dashboard", status_code=401)
+        try:
+            days = self._operations_days(request.query.get("days", "7"))
+        except ValueError as exc:
+            return error_response(str(exc), status_code=400)
+        if request.query.get("view") == "reconcile":
+            from .reconciliation import window_for
+
+            try:
+                window = window_for(request.query.get("period", "today"), days, request.query.get("date"))
+            except ValueError:
+                return error_response("请选择有效的核对时段，日期不能晚于服务器今天", status_code=400)
+            response = json_response(await self._reconciliation(window))
+            if hasattr(response, "headers"):
+                response.headers["Cache-Control"] = "no-store"
+            return response
+        usage, runtime = await asyncio.gather(self._usage_analysis(days), read_runtime(self.context,
+            enabled=self._cfg("runtime_observation", False) is True, days=days), return_exceptions=True)
+        if isinstance(usage, BaseException):
+            usage = {"available": False, "reason": "error"}
+        if isinstance(runtime, BaseException):
+            runtime = {"enabled": False, "reason": "error", "sections": {}}
+        response = json_response({"scope": {"days": days}, "usage": usage, "runtime": runtime})
+        if hasattr(response, "headers"):
+            response.headers["Cache-Control"] = "no-store"
+        return response
+
+    async def _operations_action(self, diagnostics=False):
+        from astrbot.api.web import error_response, json_response, request
+        denied = self._auth_error(write=True)
+        if denied is not None:
+            return denied
+        if self._data_file is None:
+            return error_response("插件数据目录不可用", status_code=503)
+        try:
+            if len(await request.body()) > 16384:
+                return error_response("请求超过上限", status_code=413)
+            body = await request.json()
+            if not isinstance(body, dict):
+                raise ValueError("需要 JSON 对象")
+            if diagnostics:
+                model_enabled = self._cfg("manual_diagnostics", False) is True
+                if not model_enabled and (body.get("action") == "run" or (body.get("action") == "preview" and body.get("providers"))):
+                    return error_response("模型实验默认关闭，可在插件配置中启用", status_code=403)
+                from .diagnostics import Diagnostics
+                if self._diagnostic_service is None:
+                    self._diagnostic_service = Diagnostics(self.context, self._data_file.parent)
+                body = dict(body)
+                days = self._operations_days(body.pop("days", 7))
+                evidence = None
+                if body.get("action") == "preview" and body.get("include_evidence") is True and body.get("mode") == "explain":
+                    usage = await self._usage_analysis(days)
+                    current = usage.get("current", {}) if usage.get("available") else {}
+                    evidence = {key: current[name] for key, name in (("calls", "calls"), ("failed", "errors"), ("tokens", "tokens")) if type(current.get(name)) is int}
+                experiment = _MANUAL_EXPERIMENT.set(body.get("action") == "run")
+                try:
+                    payload = await self._diagnostic_service.handle(body, admin=True, evidence=evidence)
+                finally:
+                    _MANUAL_EXPERIMENT.reset(experiment)
+                if body.get("action") == "status" and payload.get("ok"):
+                    payload["model_enabled"] = model_enabled
+                    if not model_enabled:
+                        payload["providers"] = []
+            else:
+                from .changebook import Changebook
+                try:
+                    payload = await asyncio.to_thread(Changebook(self._data_file.parent / "changebook.sqlite3").handle, body)
+                except ValueError as exc:
+                    return error_response(str(exc) or "变更簿数据无效", status_code=400)
+            response = json_response(payload)
+            if hasattr(response, "headers"):
+                response.headers["Cache-Control"] = "no-store"
+            return response
+        except (ValueError, TypeError):
+            return error_response("无效的操作、范围或输入", status_code=400)
+        except Exception:
+            return error_response("操作未能完成，请检查存储、配置或模型服务", status_code=503)
+
+    @_page_api
+    async def api_archive(self):
+        from astrbot.api.web import error_response, json_response, request
+        from .daily_archive import handle_archive
+        denied = self._auth_error(write=True)
+        if denied is not None:
+            return denied
+        if not self._data_file:
+            return error_response("本地目录不可用", status_code=503)
+        try:
+            if len(await request.body()) > 2048:
+                return error_response("归档请求过大", status_code=413)
+            body = await request.json()
+            async def get_prices():
+                return await asyncio.to_thread(self._events.price_rows) if self._events is not None else []
+            result = await handle_archive(self._data_file.parent / "daily-paths-v1.db", body,
+                                          context=self.context, get_prices=get_prices)
+            response = json_response(result)
+            if hasattr(response, "headers"):
+                response.headers["Cache-Control"] = "no-store"
+            return response
+        except (ValueError, TypeError):
+            return error_response("操作未完成：请核对日期、存储上限和归档范围", status_code=400)
+        except Exception:
+            return error_response("归档存储不可用；未覆盖已有记录", status_code=503)
+
+    @_page_api
+    async def api_changebook(self):
+        return await self._operations_action()
+
+    @_page_api
+    async def api_diagnostics(self):
+        return await self._operations_action(diagnostics=True)
+
+    @_page_api
+    async def api_host_usage(self):
+        """只读展示 AstrBot 原生请求，不读写本插件历史。"""
+        from astrbot.api.web import error_response, json_response, request
+
+        if not getattr(request, "username", None):
+            return error_response("需要登录 Dashboard", status_code=401)
+        response = json_response(await read_host_usage(self.context))
+        if hasattr(response, "headers"):
+            response.headers["Cache-Control"] = "no-store"
+        return response
+
+    @_page_api
     async def api_stats(self):
         """视图要的数据。?days=N 按天筛选（0 = 全部），?tail=N 取调用日志的尾部。"""
         from astrbot.api.web import error_response, json_response, request
@@ -748,6 +1119,7 @@ class UsageStatsPlugin(Star):
                     if self._event_dropped:
                         warnings.append(f"写入队列曾达到上限，{self._event_dropped} 条明细未保留；日汇总不受此限制影响。")
                     payload["settings"] = self._settings_snapshot()
+                    payload["budget_alerts"], payload["budget_progress"] = await self._budget_alerts()
                     payload.setdefault("pricing", {})["sync_error"] = self._price_sync_error
                     payload["collection"] = {
                         "plugin_enabled": bool(self._cfg("enabled", False)),
@@ -982,12 +1354,15 @@ class UsageStatsPlugin(Star):
 
         日汇总写回空结构，保留价格和文本日志；返回各存储的实际完成状态。
         """
+        if self._data_file and (self._history_readonly or store.load_history(self._data_file).read_only_reason):
+            return {"baseline_plugins": len(self._baseline), "memory_calls": len(self._calls), "saved": False, "details_cleared": False, "path": "", "note": "历史文件当前受保护，原件及明细均未清空。请先备份、检查格式并重载插件。"}
         old = len(self._baseline)
         calls = len(self._calls)
         self._baseline = {}
         self._calls.clear()
         self._unsaved = 0
         self._event_queue.clear()
+        self._budget_logged.clear()
         self._event_dropped = 0
         detail_ok = self._events is not None and self._event_persistent
         if self._events is not None:

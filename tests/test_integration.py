@@ -83,6 +83,9 @@ class AssemblyTests(unittest.TestCase):
         sys.modules.pop("astrbot_plugin_usage_stats.main", None)
         cls.host_patch.stop()
     def setUp(self):
+        # These exercise the authenticated business path; JWT contracts are tested separately.
+        self.enterContext(patch("astrbot_plugin_usage_stats.dashboard_access.allow_dashboard_write",
+                                side_effect=lambda context, request: request.username == "admin"))
         self.plugin = self.module.UsageStatsPlugin(SimpleNamespace(), {"save_every": 0})
         self.plugin._events = FakeEvents()
         self.plugin._event_persistent = True
@@ -93,7 +96,10 @@ class AssemblyTests(unittest.TestCase):
             input_other=10, input_cached=5, output=3,
         ))
     def record(self, meta=None):
-        self.plugin._record(self.provider, "text_chat", self.response, {}, 200, meta)
+        # Dashboard windows exclude their end. A finished sample must predate the
+        # snapshot even if the Windows wall clock has not advanced a tick.
+        with patch.object(self.module.time, "time", return_value=self.module.time.time() - 1):
+            self.plugin._record(self.provider, "text_chat", self.response, {}, 200, meta)
     def test_memory_cap_never_discards_unsaved_calls_after_save_failure(self):
         self.plugin.config["memory_cap"] = 1
         self.record()
@@ -134,6 +140,31 @@ class AssemblyTests(unittest.TestCase):
         self.plugin._record(self.provider, "text_chat_stream", None, {}, 20, {"result": "canceled"})
         self.assertEqual(self.plugin._calls[0].result, "canceled")
         self.assertFalse(self.plugin._calls[0].ok)
+
+    def test_astrbot_closes_stream_on_final_response_without_reading_again(self):
+        from contextlib import aclosing
+
+        async def stream(provider):
+            yield SimpleNamespace(is_chunk=True, completion_text="part", usage=self.response.usage)
+            yield self.response
+            self.fail("the runner must not need to request another frame")
+
+        wrapped = self.module.make_wrapper(self.plugin._record, capture_timing=True)(stream, "text_chat_stream")
+
+        async def consume(stop_early=False):
+            async with aclosing(wrapped(self.provider)) as responses:
+                async for response in responses:
+                    if stop_early or not response.is_chunk:
+                        break
+
+        self.response.is_chunk = False
+        asyncio.run(consume())
+        self.response.role = "err"
+        asyncio.run(consume())
+        asyncio.run(consume(stop_early=True))
+        self.assertEqual([(c.result, c.usage.total, c.usage.usage_reported) for c in self.plugin._calls],
+                         [("success", 18, 1), ("failed", 18, 1), ("canceled", 0, 0)])
+
     def test_error_response_cannot_be_overridden_by_success_metadata(self):
         self.response.role = "err"
         self.record({"result": "success"})

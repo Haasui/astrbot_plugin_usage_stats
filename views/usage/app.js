@@ -61,15 +61,27 @@
   function goToDetailsSettings() {
     showTab("manage"); var target = $("settings-detail-history");
     if (target.disabled) target = $("tab-manage-btn");
-    target.focus(); if (typeof target.scrollIntoView === "function") target.scrollIntoView({ block: "center", behavior: "smooth" });
+    target.focus(); if (typeof target.scrollIntoView === "function") target.scrollIntoView({ block: "center" });
   }
   function editingDynamicRegion() {
-    var current = document.activeElement, regions = ["chart", "legend", "tbody", "events-body", "prices-body"];
+    if (eventOrigin) return true;
+    var current = document.activeElement, regions = ["chart", "legend", "tbody", "events-body", "prices-body", "top-body"];
     while (current) { if (current.getAttribute && regions.indexOf(current.getAttribute("id")) >= 0) return true; current = current.parentNode; }
     return false;
   }
   function dateText(seconds) { return H.known(seconds) ? new Date(seconds * 1000).toLocaleString() : "—"; }
   function palette(index) { return "var(--series-" + (index % 6 + 1) + ")"; }
+  function renderStory(o) {
+    var story = H.known(o.tokens) ? "共使用 " + H.fmt(o.tokens, 0) + " Token" : "Token 用量未提供";
+    var parts = H.components(o);
+    if (o.tokens > 0 && parts.every(function (p) { return H.known(p.value); }) &&
+        parts.reduce(function (sum, p) { return sum + p.value; }, 0) === o.tokens)
+      story += "，其中缓存读取占 " + H.percent(o.input_cached / o.tokens);
+    $("usage-story").textContent = story;
+    var coverage = H.known(o.priced_calls) && H.known(o.unpriced_calls), count = coverage ? o.priced_calls + o.unpriced_calls : null;
+    var cost = coverage && o.priced_calls === 0 && o.unpriced_calls > 0 ? "未计价" : H.known(o.estimated_cost) ? "估算 " + H.moneyShort(o.estimated_cost) + "（非账单）" : "暂无费用估算";
+    $("usage-story-meta").textContent = (H.known(o.calls) ? H.fmt(o.calls, 0) + " 次请求" : "请求数未提供") + " · " + cost + (count > 0 ? " · 已计价 " + H.fmt(o.priced_calls, 0) + " / " + H.fmt(count, 0) + " 次" : coverage ? "" : " · 计价覆盖未知");
+  }
   function renderKpis(o) {
     $("kpi-calls").textContent = H.fmt(o.calls, 0);
     $("kpi-calls-sub").textContent = "成功 " + H.fmt(o.success, 0) + " · 失败 " + H.fmt(o.failed, 0) + " · 取消 " + H.fmt(o.canceled, 0);
@@ -92,14 +104,166 @@
     $("performance-enable-details").hidden = !(noSamples && collection.detail_enabled === false);
     if (noSamples && collection.detail_enabled === false) $("kpi-tps-sub").textContent = "开启调用明细后记录性能样本";
   }
+  function bucketWindow(points, i) {
+    var stamp = points[i].timestamp, step = { day: 86400, hour: 3600, "30m": 1800 }[state.data.granularity];
+    if (!H.known(stamp) || !step) return null;
+    // Adjacent server timestamps retain the true width of coarsened buckets.
+    if (i + 1 < points.length && H.known(points[i + 1].timestamp)) step = points[i + 1].timestamp - stamp;
+    else if (i && H.known(points[i - 1].timestamp)) step = stamp - points[i - 1].timestamp;
+    var lo = stamp * 1000, hi = (stamp + step) * 1000;
+    if (displayedQuery.start) lo = Math.max(lo, Date.parse(displayedQuery.start));
+    if (displayedQuery.end) hi = Math.min(hi, Date.parse(displayedQuery.end));
+    return lo < hi && Math.max(Math.abs(lo), Math.abs(hi)) <= 8.64e15 ? [new Date(lo), new Date(hi)] : null;
+  }
+  function localInput(d) { return new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 23); }
+  function openBucket(bounds, index) {
+    if (!bounds || !sameQuery(displayedQuery, H.query(state))) return;
+    bucketOrigin = { query: displayedQuery, days: state.days, series: new Set(state.hiddenSeries), index: index, y: window.scrollY };
+    $("bucket-back").hidden = false;
+    state.custom = true; state.start = bounds[0].toISOString(); state.end = bounds[1].toISOString();
+    $("range").value = "custom"; $("custom-range").hidden = false;
+    $("start").value = localInput(bounds[0]); $("end").value = localInput(bounds[1]);
+    showTab("events"); $("tab-events-btn").focus(); changed();
+  }
+  $("bucket-back").addEventListener("click", function () {
+    var origin = bucketOrigin; if (!origin) return;
+    var q = origin.query;
+    state.custom = !!q.start; state.start = q.start || ""; state.end = q.end || ""; state.days = origin.days;
+    state.page = q.page; state.page_size = q.page_size; state.hiddenSeries = origin.series;
+    $("page-size").value = String(state.page_size); $("range").value = state.custom ? "custom" : String(state.days);
+    $("custom-range").hidden = !state.custom;
+    if (state.custom) { $("start").value = localInput(new Date(q.start)); $("end").value = localInput(new Date(q.end)); }
+    ["model", "plugin", "provider", "result"].forEach(function (key) { state[key] = q[key]; $("filter-" + key).value = q[key]; });
+    $("filter-note").className = "sr-only"; showTab("stats"); $("tab-stats-btn").focus();
+    load().then(function () {
+      if (state.tab !== "stats" || !sameQuery(q, displayedQuery) || !$("chart").querySelectorAll) return;
+      var bars = $("chart").querySelectorAll(".chart-bar"), target = bars[origin.index];
+      if (target) { bars[0].setAttribute("tabindex", "-1"); target.setAttribute("tabindex", "0"); target.focus(); }
+      if (window.scrollTo) window.scrollTo(0, origin.y);
+    });
+  });
+  function renderSources(series, overview, spend, colors) {
+    var list = $("source-shares"), total = series.reduce(function (sum, item) { return sum + item.total; }, 0);
+    $("source-title").textContent = state.group === "model" ? "模型占比" : "来源占比";
+    list.textContent = "";
+    if (!series.length) list.appendChild(el("li", "muted", spend ? "暂无已计价来源" : "暂无已上报用量"));
+    series.forEach(function (item) {
+      var li = el("li"), line = el("div", "share-line"), label = el("span", "share-name"), swatch = el("span", "swatch");
+      swatch.style.background = colors[item.index]; label.appendChild(swatch);
+      label.appendChild(document.createTextNode(H.displayLabel(item.label, state.group))); label.setAttribute("title", item.label);
+      line.appendChild(label); line.appendChild(el("strong", "", spend ? H.usd(item.total) : H.fmt(item.total, 0)));
+      line.appendChild(el("span", "muted", total ? H.percent(item.total / total) : "—")); li.appendChild(line);
+      if (total) {
+        var track = el("div", "share-track"), fill = el("span"); fill.style.background = colors[item.index];
+        fill.style.width = 100 * item.total / total + "%"; track.appendChild(fill); li.appendChild(track);
+      }
+      list.appendChild(li);
+    });
+    $("overview-calls").textContent = H.fmt(overview.calls, 0);
+    $("overview-priced").textContent = H.fmt(overview.priced_calls, 0) + " / " + H.fmt(overview.calls, 0);
+    $("overview-priced").classList.toggle("is-partial", overview.unpriced_calls > 0);
+    $("overview-failed").textContent = H.fmt(overview.failed, 0);
+    $("overview-failed").classList.toggle("has-failures", overview.failed > 0);
+  }
+  function renderBudgets(progress) {
+    var host = $("budget-progress"); host.textContent = "";
+    ["day", "month"].forEach(function (key) {
+      var entry = progress && progress[key]; if (!entry || !entry.limit) return;
+      var group = el("div", "limit " + (entry.ratio >= 1 ? "over" : entry.status === "warning" ? "near" : ""));
+      var name = key === "day" ? "今日" : "本月", line = el("div", "limit-line");
+      var covered = entry.priced_calls < entry.calls ? " · 已计价 " + H.fmt(entry.priced_calls) + "/" + H.fmt(entry.calls) : "";
+      var amount = H.known(entry.spent) ? H.money(entry.spent) : entry.calls ? "未计价" : "暂无调用";
+      line.appendChild(el("span", "", name + " " + amount + " / " + H.money(entry.limit) + covered));
+      line.appendChild(el("strong", "", H.percent(entry.ratio))); group.appendChild(line);
+      if (H.known(entry.ratio)) {
+        var track = el("div", "share-track"), fill = el("span"); fill.style.width = Math.min(100, 100 * entry.ratio) + "%";
+        track.appendChild(fill); group.appendChild(track);
+      }
+      host.appendChild(group);
+    });
+    if (!host.children.length) host.appendChild(el("span", "muted", $("budget-banner").hidden ? "未设置限额。可按日或按月设置提醒。" : "暂时无法计算进度。"));
+  }
+  var overviewOrigin, bucketOrigin;
+  function openTasks(button, key) {
+    if (!sameQuery(displayedQuery, H.query(state))) return;
+    var options = { days: displayedQuery.days };
+    if (key) {
+      overviewOrigin = { button: button, y: window.scrollY };
+      options.task_key = key; options.fromOverview = true;
+    }
+    showTab("tasks", options); activeRoute.focus();
+  }
+  function returnToOverview() {
+    showTab("stats");
+    var source = overviewOrigin && overviewOrigin.button;
+    (source && source.isConnected ? source : $("all-tasks")).focus({ preventScroll: true });
+    if (overviewOrigin && window.scrollTo) window.scrollTo(0, overviewOrigin.y);
+    overviewOrigin = null;
+  }
+  function resultBadge(text, kind) { return el("span", "result-badge " + kind, text); }
+  function renderTopTasks(report) {
+    var body = $("top-body"), rows = report && report.items || []; body.textContent = "";
+    $("top-tasks").hidden = !rows.length; $("all-tasks").hidden = !report;
+    var note = "仅在今天、近 7 天或近 30 天且未添加其他筛选时，展示完整时段内的关联任务。";
+    if (report) {
+      note = report.total ? "共 " + H.fmt(report.total) + " 个关联任务，按已计价费用排序" : "暂无关联任务。只能关联开启明细后有任务标识的调用。";
+      if (report.total && !rows.length) note += "，暂无已计价任务";
+      if (report.unlinked_calls || report.legacy_calls) note += " · 不含 " + H.fmt(report.unlinked_calls + report.legacy_calls) + " 次未关联或仅有日汇总的调用";
+    }
+    $("top-note").textContent = note;
+    rows.forEach(function (row) {
+      var tr = el("tr"), first = el("td"), link = el("button", "text-button task-jump", dateText(row.last_at));
+      link.type = "button"; link.appendChild(el("small", "", "#" + row.task_key.slice(0, 6)));
+      link.addEventListener("click", function () { openTasks(link, row.task_key); }); first.appendChild(link); tr.appendChild(first);
+      tr.appendChild(el("td", "num", H.fmt(row.calls, 0) + " 次"));
+      var tokens = el("td", "num", H.fmt(row.tokens, 0));
+      if (row.usage_calls < row.calls) tokens.appendChild(el("small", "", "上报 " + row.usage_calls + "/" + row.calls));
+      tr.appendChild(tokens);
+      var status = el("td"), price = el("td", "num", H.usd(row.estimated_cost));
+      status.appendChild(row.failed ? resultBadge("含失败", "failed") : row.canceled ? resultBadge("含取消", "canceled") : resultBadge("全部成功", "success"));
+      if (row.priced_calls < row.calls) price.appendChild(el("small", "", "计价 " + row.priced_calls + "/" + row.calls));
+      tr.appendChild(status); tr.appendChild(price); body.appendChild(tr);
+    });
+  }
+  $("all-tasks").addEventListener("click", function () { openTasks(this); });
+  $("inspect-anomaly").addEventListener("click", function () { showTab("anomalies"); activeRoute.focus(); });
+  $("measure").addEventListener("click", function (ev) {
+    var b = ev.target.closest("button[data-measure]"); if (!b || !state.data) return;
+    state.measure = b.dataset.measure; state.hiddenSeries.clear(); renderChart();
+  });
+  $("chart-density").addEventListener("click", function () { state.hourly = !state.hourly; renderChart(); });
   var chartWidth = 0;
   function renderChart() {
     var host = $("chart"); chartWidth = host.clientWidth; host.textContent = "";
-    var chart = H.stacks(state.data.timeline, state.group, state.hiddenSeries);
+    var o = state.data.overview || {}, points = state.data.timeline || [];
+    var supportsCost = points.some(function (point) { return "estimated_cost" in point; });
+    var spend = supportsCost && (state.measure ? state.measure === "estimated_cost" : H.known(o.estimated_cost));
+    var measure = spend ? "estimated_cost" : "tokens", unit = state.data.granularity;
+    var canRollUp = unit === "hour" && points.length > 24 && !displayedQuery.start && points.every(function (p) { return H.known(p.timestamp); });
+    $("chart-density").hidden = !canRollUp; $("chart-density").textContent = state.hourly ? "按日查看" : "按小时查看";
+    if (canRollUp && !state.hourly) { points = H.daily(points, state.group, measure); unit = "day"; }
+    var chart = H.stacks(points, state.group, state.hiddenSeries, measure);
+    syncSeg("measure", "measure", measure); $("measure").children[0].disabled = !supportsCost;
+    $("trend-title").textContent = spend ? "已计价费用" : "Token 用量";
+    $("trend-total").textContent = spend ? H.usd(o.estimated_cost) : H.fmt(o.tokens, 0);
+    $("trend-unit").textContent = spend ? "USD · 估算，非账单" : "Token";
+    if (o.unpriced_calls > 0) $("trend-unit").textContent += " · " + H.fmt(o.unpriced_calls) + " 次未计价";
+    var colorKeys = chart.series.slice(0, 6).map(function (item) { return item.key; }).sort();
+    var colors = chart.series.map(function (item) { return item.index < 6 ? palette(colorKeys.indexOf(item.key)) : "var(--series-other)"; });
+    if (state.group === "plugin") {
+      pluginColors.clear(); colorKeys.forEach(function (key, i) { pluginColors.set(key, i); });
+    }
+    renderSources(chart.series, o, spend, colors);
+    function valueText(value) { return spend ? H.usd(value) : H.fmt(value, 0) + " Token"; }
+    function axis(value) {
+      if (!spend) return H.compact(value);
+      if (value >= 1000) return "$" + H.compact(value);
+      return value && value < .0001 ? "$" + value.toExponential(1) : "$" + H.fmt(value, 4);
+    }
     var legend = $("legend"); legend.textContent = "";
     chart.series.forEach(function (item) {
       var b = el("button"), sw = el("span", "swatch"); b.type = "button";
-      sw.style.background = palette(item.index); b.appendChild(sw); b.appendChild(document.createTextNode(H.displayLabel(item.label, state.group) + " · " + H.compact(item.total)));
+      sw.style.background = colors[item.index]; b.appendChild(sw); b.appendChild(document.createTextNode(H.displayLabel(item.label, state.group)));
       b.setAttribute("aria-pressed", String(!state.hiddenSeries.has(item.key)));
       b.setAttribute("aria-label", "切换图表系列 " + item.label);
       b.addEventListener("click", function () {
@@ -109,47 +273,59 @@
       }); legend.appendChild(b);
     });
     $("chart-detail").textContent = "";
-    $("chart-peak").textContent = "按" + ({ day: "日", hour: "小时", "30m": "30 分钟" }[state.data.granularity] || "时间") + "统计 · 可见峰值 " + H.compact(chart.max) + " Token";
-    if (!chart.points.length || chart.max === 0) {
+    var interval = { day: "日", hour: "小时", "30m": "30 分钟" }[unit] || "时段";
+    $("chart-peak").textContent = "按" + interval + "统计 · UTC+8" + (chart.max ? " · 可见峰值 " + valueText(chart.max) : "");
+    if (!chart.points.length || !chart.max) {
       $("chart-caption").textContent = "";
-      host.appendChild(el("div", "empty", chart.series.length && state.hiddenSeries.size ? "当前可见系列无用量；可用图例恢复。" : "这个范围内没有 Token 用量。")); return;
+      var emptyText = spend ? (H.known(o.estimated_cost) ? "已计价部分的费用为零。" : "没有可计价的调用，请检查价格和用量上报。") : "这个范围内没有 Token 用量。";
+      host.appendChild(el("div", "empty", chart.series.length && state.hiddenSeries.size ? "可见系列暂无数值，可用图例恢复。" : emptyText)); return;
     }
     var available = chartWidth || 760, narrow = available < 530, height = narrow ? 214 : 260;
-    var left = narrow ? 52 : 68, top = 18, bottom = narrow ? 36 : 40, plotHeight = height - top - bottom;
+    var left = spend ? 74 : narrow ? 52 : 68, top = 18, bottom = narrow ? 36 : 40, plotHeight = height - top - bottom;
     // Preserve the full time range. Only very dense selections need local scrolling.
     var wide = (available - left - 15) / chart.points.length < 7;
     var width = wide ? chart.points.length * 14 + left + 15 : available, plotWidth = width - left - 15;
-    $("chart-caption").textContent = wide ? "横向滚动查看完整范围" : "";
-    var canvas = svg("svg", { viewBox: "0 0 " + width + " " + height, class: "chart-svg", role: "group", "aria-label": "Token 堆叠柱图，左右方向键查看时间桶" });
+    var windows = chart.points.map(function (_, i) { return bucketWindow(chart.points, i); });
+    $("chart-caption").textContent = [wide && "横向滚动查看完整范围", windows.some(Boolean) && "选择柱子查看该时段的请求明细"].filter(Boolean).join(" · ");
+    var canvas = svg("svg", { viewBox: "0 0 " + width + " " + height, class: "chart-svg", role: "group", "aria-label": (spend ? "已计价费用" : "Token") + "堆叠柱图，左右方向键查看时间桶" });
     if (wide) canvas.style.minWidth = width + "px";
     // Each tick and segment uses the same linear scale. Tiny values stay tiny, not a minimum-height floor.
     for (var tick = 0; tick <= 4; tick++) {
       var y = top + plotHeight * tick / 4;
       canvas.appendChild(svg("line", { x1: left, x2: width - 15, y1: y, y2: y, class: "chart-grid" }));
-      canvas.appendChild(svg("text", { x: left - 8, y: y + 4, "text-anchor": "end" }, H.compact(chart.max * (4 - tick) / 4)));
+      canvas.appendChild(svg("text", { x: left - 8, y: y + 4, "text-anchor": "end" }, axis(chart.max * (4 - tick) / 4)));
     }
     var bars = [], slot = plotWidth / chart.points.length, barWidth = slot * .66;
     chart.points.forEach(function (point, index) {
-      var description = point.label + " · " + H.fmt(point.total) + " Token · " + H.fmt(point.calls) + " 次请求";
-      if (state.hiddenSeries.size) description += "（仅可见系列 Token；请求数仍为该时间桶全部请求）";
-      point.segments.forEach(function (s) { description += "；" + s.label + " " + H.fmt(s.value); });
-      var g = svg("g", { class: "chart-bar", tabindex: index === 0 ? "0" : "-1", role: "img", "aria-label": description });
+      var amount = point.unknown ? (spend ? "未计价" : "未上报") : valueText(point.total);
+      var description = point.label + " · " + amount + " · " + H.fmt(point.calls) + " 次请求";
+      if (spend && point.priced < point.calls) description += "（计价 " + point.priced + "/" + point.calls + "）";
+      if (state.hiddenSeries.size) description += "（仅可见系列；请求数仍为该时间桶全部请求）";
+      point.segments.forEach(function (s) { description += "；" + s.label + " " + valueText(s.value); });
+      var g = svg("g", { class: "chart-bar", tabindex: index === 0 ? "0" : "-1", role: windows[index] ? "button" : "img", "aria-label": description + (windows[index] ? "；查看该时段的请求明细" : "") });
       g.appendChild(svg("title", {}, description));
       point.segments.forEach(function (s) {
         g.appendChild(svg("rect", { x: left + slot * index + (slot - barWidth) / 2, y: top + plotHeight - (s.offset + s.value) / chart.max * plotHeight,
-          width: barWidth, height: s.value / chart.max * plotHeight, fill: palette(s.index) }));
+          width: barWidth, height: s.value / chart.max * plotHeight, fill: colors[s.index] }));
       });
       g.appendChild(svg("rect", { x: left + slot * index, y: top, width: slot, height: plotHeight, class: "chart-hit" }));
       function show() { $("chart-detail").textContent = description; }
-      g.addEventListener("focus", show); g.addEventListener("mouseenter", show); g.addEventListener("click", show);
+      g.addEventListener("focus", show); g.addEventListener("mouseenter", show); g.addEventListener("click", function () { if (windows[index]) openBucket(windows[index], index); else show(); });
       bars.push(g); canvas.appendChild(g);
-      if (index === 0 || index === chart.points.length - 1 || (!narrow && index === Math.floor(chart.points.length / 2))) {
+      var x = left + slot * (index + .5);
+      if (slot > 65 && point.total) {
+        canvas.appendChild(svg("text", { x: x, y: top + plotHeight * (1 - point.total / chart.max) - 6, "text-anchor": "middle" }, axis(point.total)));
+      }
+      if (slot >= 48 && unit === "day") {
+        canvas.appendChild(svg("text", { x: x, y: height - 16, "text-anchor": "middle" }, point.label.slice(-5).replace("-", "/")));
+      } else if (index === 0 || index === chart.points.length - 1 || (!narrow && index === Math.floor(chart.points.length / 2))) {
         canvas.appendChild(svg("text", { x: index === 0 ? left : index === chart.points.length - 1 ? width - 15 : left + slot * (index + .5), y: height - 16, "text-anchor": index === 0 ? "start" : index === chart.points.length - 1 ? "end" : "middle" }, point.label.replace(/^\d{4}-/, "")));
       }
     });
     canvas.addEventListener("keydown", function (ev) {
       var index = bars.indexOf(ev.target), next = index;
       if (index < 0) return;
+      if (windows[index] && (ev.key === "Enter" || ev.key === " ")) { ev.preventDefault(); openBucket(windows[index], index); return; }
       if (ev.key === "ArrowRight" || ev.key === "ArrowDown") next = Math.min(bars.length - 1, index + 1);
       else if (ev.key === "ArrowLeft" || ev.key === "ArrowUp") next = Math.max(0, index - 1);
       else if (ev.key === "Home") next = 0; else if (ev.key === "End") next = bars.length - 1; else return;
@@ -184,12 +360,12 @@
   }
   function renderAnalysis() {
     var rows = ((state.data || {}).analysis || {})[state.analysisGroup] || [], body = $("tbody"); body.textContent = "";
-    ["tokens", "calls", "failed"].forEach(function (key) {
+    ["tokens", "calls", "failed", "estimated_cost"].forEach(function (key) {
       var selected = state.sort.key === key, ascending = selected && state.sort.dir === "asc";
       var heading = $("th-" + key), button = $("sort-" + key);
       if (selected) heading.setAttribute("aria-sort", ascending ? "ascending" : "descending");
       else heading.removeAttribute("aria-sort");
-      var label = { tokens: "Token", calls: "请求数", failed: "失败数" }[key];
+      var label = { tokens: "Token", calls: "请求数", failed: "失败数", estimated_cost: "估算费用" }[key];
       button.setAttribute("aria-label", "按" + label + (selected && !ascending ? "升序" : "降序") + "排列");
     });
     $("table").hidden = !rows.length; $("table-scroll").hidden = !rows.length; $("empty").hidden = Boolean(rows.length);
@@ -203,15 +379,18 @@
       name.appendChild(b); tr.appendChild(name);
       var usage = el("td", "num usage-cell"); usage.appendChild(el("span", "usage-value", H.fmt(row.tokens, 0)));
       if (total > 0 && H.known(row.tokens)) { var track = el("span", "usage-track"), fill = el("span", "usage-fill"); track.setAttribute("aria-hidden", "true"); fill.style.width = Math.max(0, Math.min(100, row.tokens / total * 100)) + "%"; track.appendChild(fill); usage.appendChild(track); }
-      tr.appendChild(usage); ["calls", "failed"].forEach(function (key) { tr.appendChild(el("td", "num", H.fmt(row[key], 0))); }); body.appendChild(tr);
+      tr.appendChild(usage); ["calls", "failed"].forEach(function (key) { tr.appendChild(el("td", "num", H.fmt(row[key], 0))); });
+      var cost = el("td", "num", H.money(row.estimated_cost));
+      if (row.priced_calls < row.calls) cost.appendChild(el("small", "", "计价 " + row.priced_calls + "/" + row.calls));
+      tr.appendChild(cost); body.appendChild(tr);
     });
   }
   var columns = [
-    ["model", "模型", 146], ["result", "结果", 66], ["tokens", "Token", 92], ["timestamp", "时间", 164], ["plugin", "来源插件", 154], ["provider", "提供方", 126],
-    ["input_other", "输入", 100], ["input_cached", "缓存读取", 108], ["output", "输出", 100],
-    ["reasoning", "推理", 100], ["cache_write", "缓存写入", 110], ["latency_ms", "耗时 ms", 110], ["ttft_ms", "TTFT ms", 110],
-    ["tps", "TPS", 100], ["estimated_cost", "估价 USD", 130], ["id", "记录 ID", 180]
-  ].map(function (c) { return { key: c[0], label: c[1], width: c[2], defaultWidth: c[2], visible: ["reasoning", "cache_write", "ttft_ms", "id"].indexOf(c[0]) < 0 }; });
+    ["model", "模型", 150], ["result", "结果", 78], ["tokens", "Token", 92], ["estimated_cost", "估价 USD", 114],
+    ["timestamp", "时间", 165], ["plugin", "来源插件", 145], ["provider", "提供方", 113], ["output", "输出", 76],
+    ["latency_ms", "耗时 ms", 90], ["input_other", "输入", 100], ["input_cached", "缓存读取", 108],
+    ["reasoning", "推理", 100], ["cache_write", "缓存写入", 110], ["ttft_ms", "TTFT ms", 110], ["tps", "TPS", 100], ["id", "记录 ID", 180]
+  ].map(function (c, index) { return { key: c[0], label: c[1], width: c[2], defaultWidth: c[2], visible: index < 9 }; });
   function eventValue(item, key) {
     if (key === "timestamp") return dateText(item[key]);
     if (key === "estimated_cost") return H.money(item[key]);
@@ -222,8 +401,42 @@
   var compactEventTime = new Intl.DateTimeFormat(undefined, { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" });
   var responsiveColumns = ["model", "result", "tokens"];
   var numericColumns = ["tokens", "input_other", "input_cached", "output", "reasoning", "cache_write", "latency_ms", "ttft_ms", "tps", "estimated_cost"];
+  var eventOrigin;
+  function openReceipt(item, button) {
+    var data = $("receipt-data"); data.textContent = "";
+    eventOrigin = { button: button, y: window.scrollY, left: $("events-table-scroll").scrollLeft };
+    columns.forEach(function (c) {
+      var pair = el("div"), value = eventValue(item, c.key);
+      if (c.key === "estimated_cost") value = H.known(item.estimated_cost) ? H.usd(item.estimated_cost) : "未计价";
+      if (c.key === "tokens" && !H.known(item.tokens)) value = "未上报";
+      pair.appendChild(el("dt", "", c.label)); pair.appendChild(el("dd", "", value)); data.appendChild(pair);
+    });
+    $("event-list").hidden = true; $("event-receipt").hidden = false;
+    $("receipt-title").focus();
+  }
+  function closeReceipt(restore) {
+    if (!eventOrigin) return;
+    $("event-list").hidden = false; $("event-receipt").hidden = true; $("receipt-data").textContent = "";
+    if (restore) {
+      eventOrigin.button.focus({ preventScroll: true }); $("events-table-scroll").scrollLeft = eventOrigin.left;
+      if (window.scrollTo) window.scrollTo(0, eventOrigin.y);
+    }
+    eventOrigin = null;
+  }
+  $("receipt-back").addEventListener("click", function () { closeReceipt(true); });
+  $("event-receipt").addEventListener("keydown", function (event) { if (event.key === "Escape") closeReceipt(true); });
+  function eventTotals(events) {
+    var s = events.summary;
+    if (!s || !events.total) return "";
+    var price = H.known(s.estimated_cost) ? "估算 " + H.usd(s.estimated_cost) : "未计价";
+    return "匹配 " + H.fmt(events.total, 0) + " 条 · 失败 " + H.fmt(s.failed, 0) + " 次 · " +
+      (H.known(s.tokens) ? H.fmt(s.tokens, 0) + " Token" : "用量未上报") +
+      (s.usage_calls < events.total ? "（上报 " + H.fmt(s.usage_calls, 0) + " 条）" : "") +
+      " · " + price + "（计价 " + H.fmt(s.priced_calls, 0) + "/" + H.fmt(events.total, 0) + "）";
+  }
   function renderEvents() {
     var data = state.data || {}, events = data.events || {}, items = events.items || [], head = $("events-head"), body = $("events-body"), visible = columns.filter(function (c) { return c.visible; });
+    closeReceipt(false); $("event-totals").textContent = eventTotals(events);
     head.textContent = ""; body.textContent = ""; var tr = el("tr");
     var timestampVisible = visible.some(function (c) { return c.key === "timestamp"; });
     visible.forEach(function (c) {
@@ -235,8 +448,16 @@
     head.appendChild(tr);
     items.forEach(function (item) {
       var row = el("tr");
-      visible.forEach(function (c) {
-        var value = eventValue(item, c.key), cell = el("td", numericColumns.indexOf(c.key) >= 0 ? "num" : c.key === "result" && item.result !== "success" ? "event-non-success" : "", value);
+      visible.forEach(function (c, i) {
+        var value = eventValue(item, c.key), cell = el("td", numericColumns.indexOf(c.key) >= 0 ? "num" : "");
+        cell.setAttribute("data-label", c.label); cell.setAttribute("data-field", c.key);
+        if (c.key === "estimated_cost" && !H.known(item.estimated_cost)) value = "未计价";
+        if (i === 0) {
+          var button = el("button", "text-button event-link", value); button.type = "button";
+          button.setAttribute("aria-label", "查看请求详情：" + value + "，" + dateText(item.timestamp));
+          button.addEventListener("click", function () { openReceipt(item, button); }); cell.appendChild(button);
+        } else if (c.key === "result") cell.appendChild(resultBadge(value, item.result));
+        else cell.textContent = value;
         if (c.key === "model" && timestampVisible && H.known(item.timestamp)) {
           var time = el("small", "event-compact-time", compactEventTime.format(new Date(item.timestamp * 1000)));
           time.setAttribute("aria-hidden", "true"); cell.appendChild(time);
@@ -271,6 +492,52 @@
     width.addEventListener("change", function () { c.width = Math.max(70, Math.min(600, Number(width.value) || c.width)); width.value = String(c.width); renderEvents(); });
     wrap.appendChild(label); wrap.appendChild(width); $("event-columns").appendChild(wrap);
   });
+  var hostUsageRequested = false, hostUsageLoading = false;
+  function hostName(value, fallback) { return typeof value === "string" && value.trim() ? value : fallback; }
+  function renderHostUsage(payload) {
+    var status = $("host-usage-status"), body = $("host-usage-body");
+    if (payload && payload.available === false && payload.reason === "unsupported") {
+      status.textContent = "当前 AstrBot 版本不提供宿主请求记录。";
+      return;
+    }
+    if (!payload || payload.available !== true || !Array.isArray(payload.rows)) throw new Error("Host request history unavailable");
+    var results = { completed: "已完成", aborted: "中止", error: "出错" };
+    payload.rows.slice(0, 50).forEach(function (item) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) return;
+      var row = el("tr"), model = el("th", "host-usage-model", hostName(item.model, "—"));
+      model.setAttribute("scope", "row"); row.appendChild(model);
+      var result = typeof item.status === "string" && Object.prototype.hasOwnProperty.call(results, item.status) ? results[item.status] : "未知";
+      row.appendChild(el("td", item.status === "aborted" || item.status === "error" ? "event-non-success" : "", result));
+      var timeCell = el("td", "host-usage-time"), stamp = typeof item.created_at === "string" ? Date.parse(item.created_at) : NaN;
+      if (H.known(stamp)) {
+        var time = el("time", "", dateText(stamp / 1000));
+        time.setAttribute("datetime", new Date(stamp).toISOString()); timeCell.appendChild(time);
+      } else timeCell.textContent = "—";
+      row.appendChild(timeCell);
+      row.appendChild(el("td", "", hostName(item.provider_id, "—")));
+      row.appendChild(el("td", "", hostName(item.plugin_id, "未知")));
+      [item.input_other, item.input_cached, item.output].forEach(function (value) {
+        row.appendChild(el("td", "num", H.known(value) && value >= 0 ? H.fmt(value, 0) : "—"));
+      });
+      body.appendChild(row);
+    });
+    $("host-usage-scroll").hidden = !body.children.length;
+    status.textContent = body.children.length ? "显示最近 " + body.children.length + " 条宿主请求记录。" : "AstrBot 暂无宿主请求记录。";
+  }
+  function loadHostUsage() {
+    if (!$("host-usage").open || hostUsageLoading) return;
+    hostUsageRequested = true; hostUsageLoading = true;
+    var refresh = $("host-usage-refresh"), status = $("host-usage-status");
+    refresh.setAttribute("aria-disabled", "true"); status.textContent = "正在读取宿主请求…";
+    $("host-usage-body").textContent = ""; $("host-usage-scroll").hidden = true;
+    return Promise.resolve().then(function () { return api.apiGet("host_usage", {}); }).then(renderHostUsage).catch(function () {
+      status.textContent = "无法读取宿主请求。请用「刷新宿主请求」重试。";
+    }).then(function () {
+      hostUsageLoading = false; refresh.removeAttribute("aria-disabled");
+    });
+  }
+  $("host-usage").addEventListener("toggle", function () { if (!hostUsageRequested) loadHostUsage(); });
+  $("host-usage-refresh").addEventListener("click", loadHostUsage);
   function coverageMessage(message) {
     var rules = [
       ["Daily aggregates and detail contributions differ", "日汇总与明细贡献不一致，负残差已限制为零；请检查数据备份是否来自同一批次。"],
@@ -514,13 +781,14 @@
       empty.appendChild(cell); body.appendChild(empty);
     }
     $("price-page-note").textContent = page.start + "-" + page.end + " / " + page.total + " 项";
+    $("price-match").textContent = priceSearch ? "匹配 " + page.total + " 项。搜索仅过滤价格列表，不改变上方范围总额。" : "";
     $("price-prev").disabled = page.page <= 1; $("price-next").disabled = page.page >= page.pages; $("price-pager").hidden = page.total <= 50;
     if (focusedKey) (priceButtons.get(focusedKey) || $("price-add")).focus();
   }
   function renderPrices(data) {
     if (Array.isArray(data.prices)) manualPrices = data.prices.map(copyManual);
     priceView = H.pricing(data);
-    $("price-total").textContent = H.moneyShort(priceView.total_cost); $("price-total").setAttribute("title", H.money(priceView.total_cost));
+    $("price-total").textContent = H.money(priceView.total_cost); $("price-total").setAttribute("title", H.money(priceView.total_cost));
     if (!priceModeReady) { $("price-view").value = priceView.rows.some(function (row) { return row.calls > 0; }) ? "used" : "all"; priceModeReady = true; }
     var total = H.known(priceView.priced_calls) && H.known(priceView.unpriced_calls) ? priceView.priced_calls + priceView.unpriced_calls : null;
     $("price-summary").textContent = total === 0 ? "当前范围无调用" : H.known(total) ? "已计价 " + H.fmt(priceView.priced_calls, 0) + " / " + H.fmt(total, 0) + " 次调用" : "暂无计价覆盖数据";
@@ -542,9 +810,15 @@
     });
   }
   function render(data, params) {
+    var alerts = Array.isArray(data.budget_alerts) ? data.budget_alerts : [];
+    $("budget-notice").textContent = alerts.join("；");
+    $("budget-banner").hidden = !alerts.length;
     state.data = data; displayedQuery = Object.assign({}, params || H.query(state));
-    renderKpis(data.overview || {}); renderChart(); renderDistribution(data.overview || {}); renderAnalysis(); renderEvents(); renderCoverage(data); renderSettings(data.settings); renderPrices(data); renderOptions(data.options || {});
-    var summary = rangeText(displayedQuery); $("summary").textContent = summary; $("stats-range-summary").textContent = summary; $("stats-range-summary").setAttribute("title", summary);
+    renderStory(data.overview || {}); renderKpis(data.overview || {}); renderChart(); renderDistribution(data.overview || {}); renderAnalysis(); renderEvents(); renderCoverage(data); renderSettings(data.settings); renderPrices(data); renderOptions(data.options || {});
+    renderBudgets(data.budget_progress); renderTopTasks(data.top_tasks);
+    var summary = rangeText(displayedQuery) + (displayedQuery.start ? " · 本地时间" : " · UTC+8");
+    $("summary").textContent = summary; $("stats-range-summary").textContent = summary; $("stats-range-summary").setAttribute("title", summary);
+    $("filter-toggle").classList.toggle("has-filters", !!(displayedQuery.plugin || displayedQuery.provider || displayedQuery.model || displayedQuery.result !== "all"));
   }
   function fetchStats(params, retries, seq) {
     return api.apiGet("stats", params).catch(function (error) {
@@ -554,11 +828,27 @@
       });
     });
   }
+  function loadHint(error) {
+    if (!api) return "请从 AstrBot 的插件页面打开用量统计。";
+    var message = String(error && error.message || "");
+    if (message === "未找到该路由" || message.indexOf("用量统计正在重载") === 0)
+      return "统计接口暂不可用。请确认插件已启用，等重载完成后重新读取。";
+    if (message === "需要登录 Dashboard") return "请重新登录 AstrBot 管理面板，再打开用量统计。";
+    if (message === "统计查询失败，请稍后重试")
+      return "统计查询失败。请重新读取；若仍失败，请在 AstrBot 日志中查找「详细统计查询失败」，不要重置统计。";
+    if (message === "统计存储不可用，请检查插件数据目录") return "统计存储不可用，请检查插件数据目录和访问权限。";
+    if (message.indexOf("统计响应缺少 dashboard overview") === 0) return "页面与插件版本不一致，请重载插件并强制刷新页面。";
+    return "无法读取统计，请检查连接后重试。";
+  }
   function failedLoad(error) {
+    var hint = loadHint(error);
     setStatus("读取失败", "error");
-    $("status").setAttribute("title", String(error.message || error));
-    feedback(state.data ? "未能更新，仍显示上次成功结果：" + rangeText(displayedQuery) + "。" : !api ? "请从 AstrBot 的插件页面打开用量统计。" : "无法读取统计。", "error");
+    $("status").setAttribute("title", hint);
+    feedback(hint + (state.data ? " 仍显示上次成功结果：" + rangeText(displayedQuery) + "。" : ""), "error");
     if (!state.data) {
+      ["trend-total", "overview-calls", "overview-priced", "overview-failed", "kpi-tps", "kpi-cache", "price-total"].forEach(function (id) { $(id).textContent = "—"; });
+      $("budget-progress").textContent = "尚未读取预算。"; $("top-note").textContent = "尚未读取任务。";
+      $("all-tasks").hidden = true;
       $("chart").textContent = "暂时无法读取统计。"; $("tbody").textContent = ""; $("table").hidden = true; $("table-scroll").hidden = true;
       $("price-summary").textContent = "价格统计读取失败，请重新读取。"; $("price-source-state").textContent = "尚未取得价格状态。";
       $("settings-status").textContent = "采集设置读取失败，未修改任何设置。"; $("settings-runtime").textContent = "请重新读取后再编辑。";
@@ -592,8 +882,9 @@
       .then(function () { if (seq === loadSeq) $("dashboard").setAttribute("aria-busy", "false"); });
   }
   function changed() {
+    closeReceipt(false);
     state.page = 1; pricePage = 1; state.hiddenSeries.clear(); ++exportSeq;
-    $("filter-note").className = "sr-only"; $("export-status").textContent = ""; $("filter-note").textContent = "筛选应用到所有统计视图；调用日志仍按最近条数读取。";
+    $("filter-note").className = "sr-only"; $("export-status").textContent = ""; $("filter-note").textContent = "筛选应用到总览、排行、请求明细和价格统计；不改变预算范围。";
     return load();
   }
   $("range").addEventListener("change", function () {
@@ -609,13 +900,12 @@
   ["model", "plugin", "provider", "result"].forEach(function (key) { $("filter-" + key).addEventListener("change", function () { state[key] = $("filter-" + key).value; changed(); }); });
   $("filter-toggle").addEventListener("click", function () {
     var button = $("filter-toggle"), open = button.getAttribute("aria-expanded") !== "true";
-    button.setAttribute("aria-expanded", String(open)); button.textContent = open ? "收起筛选" : "筛选";
+    button.setAttribute("aria-expanded", String(open)); $("filter-label").textContent = open ? "收起筛选" : "筛选";
     $("filterbar").classList.toggle("is-expanded", open);
   });
   $("clear-filters").addEventListener("click", function () { ["model", "plugin", "provider", "result"].forEach(function (key) { state[key] = key === "result" ? "all" : ""; $("filter-" + key).value = state[key]; }); changed(); });
   $("group").addEventListener("click", function (ev) { var b = ev.target.closest("button[data-group]"); if (!b) return; state.group = b.dataset.group; storageSet(GROUP_KEY, state.group); syncSeg("group", "group", state.group); changed(); });
-  $("analysis-group").addEventListener("change", function () { state.analysisGroup = $("analysis-group").value; renderAnalysis(); });
-  ["tokens", "calls", "failed"].forEach(function (key) { $("sort-" + key).addEventListener("click", function () { state.sort.dir = state.sort.key === key && state.sort.dir === "desc" ? "asc" : "desc"; state.sort.key = key; renderAnalysis(); }); });
+  ["tokens", "calls", "failed", "estimated_cost"].forEach(function (key) { $("sort-" + key).addEventListener("click", function () { state.sort.dir = state.sort.key === key && state.sort.dir === "desc" ? "asc" : "desc"; state.sort.key = key; renderAnalysis(); }); });
   $("page-prev").addEventListener("click", function () { if (state.page > 1) { state.page--; load(); } });
   $("page-next").addEventListener("click", function () { var events = (state.data || {}).events || {}; if (state.page < events.total_pages) { state.page++; load(); } });
   ["prev", "next"].forEach(function (direction) {
@@ -909,43 +1199,178 @@
       event.preventDefault(); closeContextHelp(activeContextHelp.contains(document.activeElement));
     }
   });
-  var tabNames = ["stats", "analysis", "events", "prices", "log", "manage"];
-  function showTab(name) {
-    closeContextHelp(false);
-    state.tab = tabNames.indexOf(name) >= 0 ? name : "stats";
-    tabNames.forEach(function (tab) { $("tab-" + tab).hidden = state.tab !== tab; });
-    var nav = $("tabs"), current = $("tab-" + state.tab + "-btn");
-    Array.prototype.forEach.call(nav.children, function (b) { var selected = b === current; b.setAttribute("aria-selected", String(selected)); b.tabIndex = selected ? 0 : -1; b.classList.toggle("on", selected); });
-    if (nav.scrollWidth > nav.clientWidth) {
-      var strip = nav.getBoundingClientRect(), button = current.getBoundingClientRect();
-      if (button.left < strip.left) nav.scrollLeft += button.left - strip.left;
-      else if (button.right > strip.right) nav.scrollLeft += button.right - strip.right;
+  var reconcileSeq = 0;
+  async function loadReconciliation() {
+    var seq = ++reconcileSeq, period = $("reconcile-period").value, day = $("reconcile-date").value;
+    var status = $("reconcile-status"), report = $("reconcile-report"), refresh = $("reconcile-refresh");
+    $("reconcile-date-label").hidden = period !== "date";
+    refresh.removeAttribute("aria-disabled");
+    report.textContent = ""; status.textContent = "";
+    if (state.route !== "reconcile") return;
+    var query = { view: "reconcile", period: period, days: Number($("ops-days").value) };
+    if (period === "date") {
+      if (!day || !$("reconcile-date").validity.valid) { status.textContent = "请选择有效的服务器日期。"; return; }
+      query.date = day;
     }
-    storageSet(TAB_KEY, state.tab);
-    $("filterbar").hidden = state.tab === "log" || state.tab === "manage";
+    refresh.setAttribute("aria-disabled", "true"); status.textContent = "正在核对用量…";
+    try {
+      await api.ready();
+      if (seq !== reconcileSeq) return;
+      var result = await api.apiGet("operations", query);
+      if (seq !== reconcileSeq) return;
+      window.UsageOperations.renderReconciliation(report, result);
+      var win = result.window;
+      var offset = function (iso) { return iso.endsWith("+00:00") ? "UTC" : "UTC" + iso.slice(-6); };
+      var sameZone = offset(win.start) === offset(win.end);
+      var stamp = function (iso) { return iso.slice(0, 10) + " " + iso.slice(11, 16); };
+      status.textContent = stamp(win.start) + (sameZone ? "" : " " + offset(win.start)) +
+        " 至 " + stamp(win.end) + " " + offset(win.end) + "（不含）" +
+        (win.ongoing ? " · 当天尚未结束" : "") + (result.synthetic ? " · 合成示例" : "");
+    } catch (_) {
+      if (seq === reconcileSeq) {
+        report.textContent = "";
+        status.textContent = period === "date" ? "核对失败。请确认日期不晚于服务器今天，再重新核对。" : "核对失败，请检查连接后重新核对。";
+      }
+    } finally {
+      if (seq === reconcileSeq) refresh.removeAttribute("aria-disabled");
+    }
+  }
+  $("reconcile-period").addEventListener("change", loadReconciliation);
+  $("reconcile-date").addEventListener("change", loadReconciliation);
+  $("reconcile-refresh").addEventListener("click", function () {
+    if (!this.hasAttribute("aria-disabled")) loadReconciliation();
+  });
+
+  var opsSeq = 0, opsSnapshot = null, opsMounted = false;
+  function currentOps() { return opsSnapshot; }
+  async function loadOperations(reuse) {
+    var route = state.route, days = Number($("ops-days").value) || 7;
+    var status = $("ops-status"), host = $("ops-root");
+    status.hidden = route === "reconcile" || route === "archive";
+    if (route === "reconcile") return loadReconciliation();
+    try {
+      if (!opsMounted) {
+        if (window.UsageArchive) window.UsageArchive.mount($("ops-archive"), api);
+        if (window.UsageChangebook) window.UsageChangebook.mount($("ops-changebook"), api, currentOps);
+        if (window.UsageDiagnostics) window.UsageDiagnostics.mount($("ops-diagnostics"), {getSnapshot:currentOps, post:function(body){ return api.apiPost("diagnostics", Object.assign({}, body, {days:Number($("ops-days").value) || 7})); }});
+        opsMounted = true;
+      }
+      if (["archive", "changebook", "diagnostics"].indexOf(route) !== -1) {
+        var entry = $("ops-" + route).firstElementChild;
+        if (entry) entry.open = true;
+      }
+      if (route === "archive" || (reuse === true && opsSnapshot && Number(opsSnapshot.scope.days) === days)) return;
+      var seq = ++opsSeq; status.textContent = "正在读取运行证据…";
+      opsSnapshot = null; host.textContent = ""; $("ops-scenarios").textContent = "";
+      await api.ready();
+      var result = await api.apiGet("operations", {days:days});
+      if (seq !== opsSeq) return;
+      if (!result || !result.scope || Number(result.scope.days) !== days || !window.UsageOperations) throw new Error();
+      window.UsageOperations.render(host, result);
+      if (window.UsageScenarios) window.UsageScenarios.render($("ops-scenarios"), result.usage);
+      var simulation = $("ops-scenarios").firstElementChild;
+      if (simulation) simulation.open = true;
+      opsSnapshot = result; status.textContent = "";
+    } catch (_) { if (!seq || seq === opsSeq) status.textContent = "无法读取运行分析，请检查连接后再刷新。"; }
+  }
+  $("ops-days").addEventListener("change", loadOperations);
+  var costs;
+  function showCosts(view, options) {
+    if (!window.UsageCosts || !api) { $("cost-status").textContent = "成本诊断未加载，请刷新插件页面。"; return; }
+    if (!costs) costs = window.UsageCosts.create({
+      get: function (query) { return api.ready().then(function () { return api.apiGet("insights", query); }); },
+      save: function (body) { return api.ready().then(function () { return api.apiPost("settings", body); }); },
+      balance: function (body) { return api.ready().then(function () { return api.apiPost("balance", body); }); },
+      saved: function () { load(); },
+      settings: goToDetailsSettings,
+      colorIndex: function (plugin) { return pluginColors.get(plugin); },
+      navigate: function (route) { showTab(route); activeRoute.focus(); },
+      overview: returnToOverview,
+      prices: function () { showTab("prices"); $("tab-prices-btn").focus(); }
+    });
+    costs.show(view, options);
+  }
+  var tabNames = ["stats", "analysis", "events", "prices", "log", "operations", "costs", "manage"];
+  var groups = Array.from($("tabs").children), routes = Array.from($("subtabs").children);
+  var lastRoute = {}, activeRoute, pluginColors = new Map();
+  function markButton(button, selected, field) {
+    button.setAttribute(field, String(selected)); button.tabIndex = selected ? 0 : -1;
+    if (!selected || !button.parentNode || !(button.parentNode.scrollWidth > button.parentNode.clientWidth)) return;
+    var strip = button.parentNode.getBoundingClientRect(), rect = button.getBoundingClientRect();
+    if (rect.left < strip.left) button.parentNode.scrollLeft += rect.left - strip.left;
+    else if (rect.right > strip.right) button.parentNode.scrollLeft += rect.right - strip.right;
+  }
+  function showTab(name, options) {
+    var previousPane = state.tab;
+    closeContextHelp(false);
+    // Old saved pane names are still valid. The former cost pane opened on tasks.
+    if (name === "costs") name = "tasks";
+    var button = routes.find(function (b) { return b.dataset.route === name; }) || $("tab-stats-btn");
+    var section = button.dataset.section, panel = button.getAttribute("aria-controls");
+    state.route = button.dataset.route || "stats"; state.tab = panel.slice(4);
+    activeRoute = button; lastRoute[section] = state.route; storageSet(TAB_KEY, state.route);
+    $("subtabs").hidden = section === "stats";
+    routes.forEach(function (b) { b.hidden = b.dataset.section !== section; });
+    groups.forEach(function (b) { markButton(b, b.dataset.section === section, "aria-pressed"); });
+    routes.forEach(function (b) { markButton(b, b === button, "aria-selected"); });
+    tabNames.forEach(function (tab) { $("tab-" + tab).hidden = state.tab !== tab; });
+    $(panel).setAttribute("aria-labelledby", button.getAttribute("id"));
+    if (state.tab === "analysis") {
+      state.analysisGroup = state.route === "analysis" ? "plugins" : state.route;
+      $("analysis-title").textContent = button.textContent; renderAnalysis();
+    }
+    if (state.tab === "operations") {
+      $("ops-title").textContent = button.textContent;
+      $("ops-period").hidden = state.route === "archive";
+      ["root", "scenarios", "archive", "changebook", "diagnostics", "reconcile"].forEach(function (area) {
+        $("ops-" + area).hidden = (area === "root" ? "operations" : area) !== state.route;
+      });
+      loadOperations(previousPane === "operations");
+    }
+    if (state.tab === "costs") { $("cost-title").textContent = button.textContent; showCosts(state.route, options); }
+    else if (costs) costs.hide();
+    var separate = state.tab === "operations" || state.tab === "costs" || state.tab === "log";
+    $("filterbar").hidden = separate || state.tab === "manage";
+    if (state.tab !== "events") closeReceipt(false);
     var viewingLog = state.tab === "log";
-    $("data-asof").hidden = viewingLog;
-    $("status").hidden = viewingLog;
-    $("stats-range-summary").hidden = state.tab === "log" || state.tab === "manage";
-    var refreshLabel = viewingLog ? "刷新调用日志" : "刷新统计";
+    $("data-asof").hidden = separate;
+    $("status").hidden = separate;
+    $("stats-range-summary").hidden = separate || state.tab === "manage";
+    $("scope-heading").textContent = state.tab === "stats" ? "用量概览" : button.textContent;
+    if (state.tab !== "events") { bucketOrigin = null; $("bucket-back").hidden = true; }
+    $("refresh").hidden = state.route === "archive";
+    var refreshLabel = state.tab === "costs" || state.tab === "operations" ? "刷新" + button.textContent : viewingLog ? "刷新调用日志" : "刷新统计";
+    if (state.route === "diagnostics" || state.route === "changebook") refreshLabel = "刷新运行证据";
     $("refresh").setAttribute("aria-label", refreshLabel);
     $("refresh").setAttribute("title", refreshLabel);
     feedback(feedbackText, feedbackKind);
     if (state.tab !== "manage") disarmReset();
     if (state.tab === "log" && !logLines.length) loadLog();
   }
-  $("tabs").addEventListener("click", function (ev) { var b = ev.target.closest("button[data-tab]"); if (b && b.dataset.tab !== state.tab) showTab(b.dataset.tab); });
-  $("tabs").addEventListener("keydown", function (ev) {
-    var buttons = $("tabs").children, current = Array.prototype.indexOf.call(buttons, ev.target.closest("button[data-tab]")), next = current;
-    if (current < 0) return;
-    if (ev.key === "ArrowRight") next = (current + 1) % buttons.length; else if (ev.key === "ArrowLeft") next = (current - 1 + buttons.length) % buttons.length;
-    else if (ev.key === "Home") next = 0; else if (ev.key === "End") next = buttons.length - 1; else return;
-    ev.preventDefault(); showTab(buttons[next].dataset.tab); buttons[next].focus();
-  });
+  function useNav(id) {
+    var nav = $(id);
+    function activate(b) {
+      if (!b) return;
+      var group = b.dataset.section;
+      var route = b.dataset.route || lastRoute[group] || (group === "stats" ? "stats" : routes.find(function (r) { return r.dataset.section === group; }).dataset.route);
+      if (route !== state.route) showTab(route);
+    }
+    nav.addEventListener("click", function (ev) { activate(ev.target.closest("button")); });
+    nav.addEventListener("keydown", function (ev) {
+      var buttons = Array.from(nav.children).filter(function (b) { return !b.hidden; });
+      var current = buttons.indexOf(ev.target.closest("button")), next = current;
+      if (current < 0) return;
+      if (ev.key === "ArrowRight") next = (current + 1) % buttons.length; else if (ev.key === "ArrowLeft") next = (current - 1 + buttons.length) % buttons.length;
+      else if (ev.key === "Home") next = 0; else if (ev.key === "End") next = buttons.length - 1; else return;
+      ev.preventDefault(); activate(buttons[next]); buttons[next].focus();
+    });
+  }
+  useNav("tabs"); useNav("subtabs");
   settingsInputs.forEach(function (id) { $(id).addEventListener("input", settingsChanged); $(id).addEventListener("change", settingsChanged); });
   $("settings-save").addEventListener("click", saveSettings);
   $("settings-revert").addEventListener("click", revertSettings);
-  $("refresh").addEventListener("click", function () { if (state.tab === "log") loadLog(); else load(); });
+  $("budget-open").addEventListener("click", function () { showTab("budget"); activeRoute.focus(); });
+  $("refresh").addEventListener("click", function () { if (state.tab === "log") loadLog(); else if (state.tab === "operations") loadOperations(); else if (state.tab === "costs") showCosts(); else load(); });
   $("events-enable-details").addEventListener("click", goToDetailsSettings);
   $("performance-enable-details").addEventListener("click", goToDetailsSettings);
   $("coverage-open").addEventListener("click", function () { showTab("manage"); $("coverage-summary").focus(); });
@@ -975,5 +1400,5 @@
   }
   $("range").value = String(state.days); syncSeg("group", "group", state.group); showTab(storageGet(TAB_KEY));
   load();
-  setInterval(function () { if (!document.hidden && state.tab !== "log" && !resetting && !priceSaving && !editingDynamicRegion()) load({ automatic: true }); }, 30000);
+  setInterval(function () { if (!document.hidden && state.tab !== "operations" && state.tab !== "costs" && state.tab !== "log" && !resetting && !priceSaving && !editingDynamicRegion()) load({ automatic: true }); }, 30000);
 })();
