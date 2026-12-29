@@ -4,7 +4,9 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>用量统计</title>
-  <link rel="stylesheet" href="./style.css?v=1.0.1" />
+  <link rel="stylesheet" href="./style.css?v=1.3.1" />
+  <link rel="stylesheet" href="./operations.css?v=1.3.1" />
+  <link rel="stylesheet" href="./costs.css?v=1.3.1" />
 </head>
 <body>
   <p id="summary" class="sr-only">当前统计范围</p>
@@ -12,13 +14,12 @@
     <div class="workspace-heading">
       <div class="workspace-identity"><svg class="workspace-mark" viewBox="0 0 32 32" aria-hidden="true" focusable="false"><rect x="3" y="3" width="26" height="26" rx="8" fill="currentColor"/><path d="M10 21v-5m6 5V10m6 11v-8" fill="none" stroke="var(--on-accent)" stroke-width="2.5" stroke-linecap="round"/></svg><div class="workspace-title"><h1>用量统计</h1></div></div>
     </div>
-    <nav id="tabs" class="tabs" role="tablist" aria-label="用量统计视图">
-      <button type="button" id="tab-stats-btn" role="tab" data-tab="stats" aria-controls="tab-stats" aria-selected="true" tabindex="0"><svg class="icon tab-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 20h16M7 16v-5m5 5V5m5 11V8"/></svg><span>总览</span></button>
-      <button type="button" id="tab-analysis-btn" role="tab" data-tab="analysis" aria-controls="tab-analysis" aria-selected="false" tabindex="-1"><svg class="icon tab-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 6h10M4 12h16M4 18h7"/></svg><span>分析</span></button>
-      <button type="button" id="tab-events-btn" role="tab" data-tab="events" aria-controls="tab-events" aria-selected="false" tabindex="-1"><svg class="icon tab-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="5" y="3" width="14" height="18" rx="2"/><path d="M9 8h6M9 12h6M9 16h3"/></svg><span>请求明细</span></button>
-      <button type="button" id="tab-prices-btn" role="tab" data-tab="prices" aria-controls="tab-prices" aria-selected="false" tabindex="-1"><svg class="icon tab-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 3v18m5-14H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6" transform="translate(0 -2) scale(1 .95)"/></svg><span>价格统计</span></button>
-      <button type="button" id="tab-log-btn" role="tab" data-tab="log" aria-controls="tab-log" aria-selected="false" tabindex="-1"><svg class="icon tab-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m5 7 5 5-5 5m8 0h6"/></svg><span>调用日志</span></button>
-      <button type="button" id="tab-manage-btn" role="tab" data-tab="manage" aria-controls="tab-manage" aria-selected="false" tabindex="-1"><svg class="icon tab-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 7h16M4 17h16"/><circle cx="9" cy="7" r="3" fill="var(--surface)"/><circle cx="15" cy="17" r="3" fill="var(--surface)"/></svg><span>数据管理</span></button>
+    <nav id="tabs" class="tabs" aria-label="功能分组">
+      <button type="button" id="tab-stats-btn" data-section="stats" aria-controls="tab-stats" aria-pressed="true" tabindex="0"><svg class="icon tab-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 20h16M7 16v-5m5 5V5m5 11V8"/></svg><span>总览</span></button>
+      <button type="button" id="group-usage-btn" data-section="usage" aria-controls="subtabs" aria-pressed="false" tabindex="-1"><svg class="icon tab-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 6h10M4 12h16M4 18h7"/></svg><span>用量分析</span></button>
+      <button type="button" id="group-requests-btn" data-section="requests" aria-controls="subtabs" aria-pressed="false" tabindex="-1"><svg class="icon tab-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="5" y="3" width="14" height="18" rx="2"/><path d="M9 8h6M9 12h6M9 16h3"/></svg><span>任务与请求</span></button>
+      <button type="button" id="group-diagnose-btn" data-section="diagnose" aria-controls="subtabs" aria-pressed="false" tabindex="-1"><svg class="icon tab-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M2 12h5l3-7 4 14 3-7h5"/></svg><span>运行诊断</span></button>
+      <button type="button" id="group-admin-btn" data-section="admin" aria-controls="subtabs" aria-pressed="false" tabindex="-1"><svg class="icon tab-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 7h16M4 17h16"/><circle cx="9" cy="7" r="3" fill="var(--surface)"/><circle cx="15" cy="17" r="3" fill="var(--surface)"/></svg><span>管理</span></button>
     </nav>
     <div class="header-actions">
       <span id="data-asof" class="data-asof"></span>
@@ -26,81 +27,165 @@
       <button type="button" id="refresh" class="icon-button refresh-button" aria-label="刷新统计" title="刷新统计"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M20 7v5h-5M4 17v-5h5"/><path d="M6.1 7a7 7 0 0 1 11.6-1.2L20 8M4 16l2.3 2.2A7 7 0 0 0 17.9 17"/></svg></button>
     </div>
   </header>
+  <nav id="subtabs" class="subtabs" aria-label="分组视图" role="tablist" hidden>
+    <button type="button" id="tab-analysis-btn" role="tab" data-section="usage" data-route="analysis" aria-controls="tab-analysis" aria-selected="false" tabindex="-1" hidden>插件排行</button>
+    <button type="button" id="tab-models-btn" role="tab" data-section="usage" data-route="models" aria-controls="tab-analysis" aria-selected="false" tabindex="-1" hidden>模型排行</button>
+    <button type="button" id="tab-providers-btn" role="tab" data-section="usage" data-route="providers" aria-controls="tab-analysis" aria-selected="false" tabindex="-1" hidden>提供方排行</button>
+    <button type="button" id="tab-cache-btn" role="tab" data-section="usage" data-route="cache" aria-controls="tab-costs" aria-selected="false" tabindex="-1" hidden>缓存效益</button>
+    <button type="button" id="tab-routes-btn" role="tab" data-section="usage" data-route="routes" aria-controls="tab-costs" aria-selected="false" tabindex="-1" hidden>线路对比</button>
+    <button type="button" id="tab-costs-btn" role="tab" data-section="requests" data-route="tasks" aria-controls="tab-costs" aria-selected="false" tabindex="-1" hidden>单次任务</button>
+    <button type="button" id="tab-events-btn" role="tab" data-section="requests" data-route="events" aria-controls="tab-events" aria-selected="false" tabindex="-1" hidden>请求明细</button>
+    <button type="button" id="tab-log-btn" role="tab" data-section="requests" data-route="log" aria-controls="tab-log" aria-selected="false" tabindex="-1" hidden>调用日志</button>
+    <button type="button" id="tab-operations-btn" role="tab" data-section="diagnose" data-route="operations" aria-controls="tab-operations" aria-selected="false" tabindex="-1" hidden>运行分析</button>
+    <button type="button" id="tab-reconcile-btn" role="tab" data-section="diagnose" data-route="reconcile" aria-controls="tab-operations" aria-selected="false" tabindex="-1" hidden>Token 对账</button>
+    <button type="button" id="tab-anomalies-btn" role="tab" data-section="diagnose" data-route="anomalies" aria-controls="tab-costs" aria-selected="false" tabindex="-1" hidden>异常消耗</button>
+    <button type="button" id="tab-scenarios-btn" role="tab" data-section="diagnose" data-route="scenarios" aria-controls="tab-operations" aria-selected="false" tabindex="-1" hidden>分流模拟</button>
+    <button type="button" id="tab-archive-btn" role="tab" data-section="diagnose" data-route="archive" aria-controls="tab-operations" aria-selected="false" tabindex="-1" hidden>逐日档案</button>
+    <button type="button" id="tab-changebook-btn" role="tab" data-section="diagnose" data-route="changebook" aria-controls="tab-operations" aria-selected="false" tabindex="-1" hidden>变更簿</button>
+    <button type="button" id="tab-diagnostics-btn" role="tab" data-section="diagnose" data-route="diagnostics" aria-controls="tab-operations" aria-selected="false" tabindex="-1" hidden>模型实验</button>
+    <button type="button" id="tab-prices-btn" role="tab" data-section="admin" data-route="prices" aria-controls="tab-prices" aria-selected="false" tabindex="-1" hidden>价格统计</button>
+    <button type="button" id="tab-balance-btn" role="tab" data-section="admin" data-route="balance" aria-controls="tab-costs" aria-selected="false" tabindex="-1" hidden>供应商余额</button>
+    <button type="button" id="tab-budget-btn" role="tab" data-section="admin" data-route="budget" aria-controls="tab-costs" aria-selected="false" tabindex="-1" hidden>预算设置</button>
+    <button type="button" id="tab-manage-btn" role="tab" data-section="admin" data-route="manage" aria-controls="tab-manage" aria-selected="false" tabindex="-1" hidden>数据管理</button>
+  </nav>
   <section class="filters" id="filterbar" aria-label="统一筛选">
-    <div class="filter-context"><p id="stats-range-summary" class="range-summary">尚未读取统计</p><button type="button" id="filter-toggle" aria-expanded="false" aria-controls="filter-options">筛选</button></div>
+    <div class="filter-context">
+      <div><h2 id="scope-heading">用量概览</h2><p id="stats-range-summary" class="range-summary">尚未读取统计</p></div>
+      <div class="scope-actions">
+      <label><span class="sr-only">时间范围</span><select id="range" aria-label="时间范围"><option value="1">今天</option><option value="7">近 7 天</option><option value="30" selected>近 30 天</option><option value="0">全部时间</option><option value="custom">自定义时间</option></select></label>
+        <button type="button" id="filter-toggle" aria-expanded="false" aria-controls="filter-options"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h6m4 0h8M3 17h11m4 0h3"/><circle cx="11" cy="7" r="2"/><circle cx="16" cy="17" r="2"/></svg><span id="filter-label">筛选</span></button>
+      </div>
+    </div>
     <div id="filter-options">
     <div class="filter-primary">
-      <label><span class="filter-label">时间范围</span><select id="range" aria-label="时间范围"><option value="1">今天</option><option value="7">近 7 天</option><option value="30" selected>近 30 天</option><option value="0">全部时间</option><option value="custom">自定义时间</option></select></label>
       <label><span class="filter-label">模型</span><select id="filter-model" aria-label="模型"><option value="">全部模型</option></select></label>
       <label><span class="filter-label">来源插件</span><select id="filter-plugin" aria-label="来源插件"><option value="">全部插件</option></select></label>
       <label><span class="filter-label">提供方</span><select id="filter-provider" aria-label="提供方"><option value="">全部提供方</option></select></label>
       <label><span class="filter-label">结果</span><select id="filter-result" aria-label="结果"><option value="all">全部结果</option><option value="success">成功</option><option value="failed">失败</option><option value="canceled">取消</option></select></label>
-      <button type="button" id="clear-filters" class="icon-button clear-filter" aria-label="清除模型、插件、提供方和结果筛选" title="清除筛选"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m7 7 10 10M17 7 7 17"/></svg></button>
+      <button type="button" id="clear-filters" class="icon-button clear-filter" aria-label="清除模型、插件、提供方和结果筛选" title="清除筛选"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m7 7 10 10M17 7 7 17"/></svg><span>清除筛选</span></button>
+    </div>
     </div>
     <div id="custom-range" class="filter-row custom-range" hidden><label>开始（本地时间，含）<input id="start" type="datetime-local" /></label><label>结束（本地时间，不含）<input id="end" type="datetime-local" /></label><button type="button" id="apply-range">应用时间</button></div>
-    </div>
     <p id="filter-coverage" class="filter-coverage" role="status" hidden></p>
-    <p id="filter-note" class="sr-only" role="status" aria-live="polite">所有统计视图共用筛选；调用日志独立按最近条数读取。</p>
+    <p id="filter-note" class="sr-only" role="status" aria-live="polite">总览、排行、请求明细和价格统计共用筛选，预算按自然日和自然月计算。</p>
   </section>
   <main id="dashboard" aria-busy="true">
     <p id="app-feedback" class="feedback" role="status" aria-live="polite" hidden></p>
-    <section id="tab-stats" role="tabpanel" aria-labelledby="tab-stats-btn" tabindex="0">
+    <section id="tab-stats" role="region" aria-labelledby="tab-stats-btn" tabindex="0">
+      <header class="usage-brief sr-only">
+        <div role="status" aria-live="polite" aria-atomic="true"><p id="usage-story"></p><p id="usage-story-meta" class="muted"></p></div>
+      </header>
       <div class="overview-grid panel workbench">
-        <div class="workbench-head"><div class="panel-head"><div class="workbench-title"><div class="help-anchor help-heading"><h2>Token 用量趋势</h2><details class="context-help" data-help="chart"><summary aria-label="查看趋势图使用说明"><svg aria-hidden="true" focusable="false" viewBox="0 0 20 20"><circle cx="10" cy="10" r="8"/><path d="M10 9v4.4m0-7.1v.2"/></svg></summary><div class="help-bubble"><strong>如何查看用量趋势？</strong><p>点击图柱查看该时段的分量；用键盘时，聚焦图柱后按方向键切换。</p><p>点击图例可隐藏或显示系列，筛选范围不变。</p></div></details></div><p id="chart-peak" class="muted"></p></div><div id="group" class="seg" role="group" aria-label="分组方式"><button type="button" data-group="model" aria-pressed="false">按模型</button><button type="button" data-group="plugin" aria-pressed="true">按插件</button></div></div></div>
-        <section class="trend-panel">
-          <div class="kpis" aria-label="主要统计指标">
-            <article class="kpi kpi-total"><span class="kpi-label">Token 用量</span><strong id="kpi-total">—</strong></article>
-            <article class="kpi kpi-calls"><span class="kpi-label">请求数</span><strong id="kpi-calls">—</strong><small id="kpi-calls-sub">等待统计数据</small></article>
-            <article class="kpi kpi-cost"><span class="kpi-label">估算费用 · USD（非账单）</span><strong id="kpi-cost">—</strong><span id="cost-coverage" class="coverage-notice" hidden></span></article>
-            <article class="kpi kpi-success"><span class="kpi-label">成功率</span><strong id="kpi-success">—</strong><small id="kpi-success-sub">不含取消</small></article>
+        <section class="trend-panel" aria-labelledby="trend-title">
+          <div class="workbench-head">
+            <div class="panel-head"><div class="help-anchor help-heading workbench-title"><h3 id="trend-title">已计价费用</h3><details class="context-help" data-help="chart"><summary aria-label="查看趋势图使用说明"><svg aria-hidden="true" focusable="false" viewBox="0 0 20 20"><circle cx="10" cy="10" r="8"/><path d="M10 9v4.4m0-7.1v.2"/></svg></summary><div class="help-bubble"><strong>如何查看用量趋势？</strong><p>费用只累计可计价部分，未计价不等于免费。指向图柱可查看对应时段；使用键盘时，聚焦图柱后按方向键切换。</p><p>点击图柱或按 Enter / 空格键，可查看该时段保留的请求明细。仅有日汇总的时段可能没有明细。切换图例只影响图表，不改变筛选条件。</p></div></details></div>
+              <div id="measure" class="seg" role="group" aria-label="趋势指标"><button type="button" data-measure="estimated_cost" aria-pressed="true">费用</button><button type="button" data-measure="tokens" aria-pressed="false">Token</button></div>
+            </div>
+            <div class="headline"><strong id="trend-total">…</strong><span id="trend-unit">USD · 估算，非账单</span></div>
+            <div class="chart-context"><p id="chart-peak" class="muted"></p><button type="button" id="chart-density" class="text-button" hidden>按小时查看</button><p id="chart-caption" class="muted chart-caption"></p></div>
           </div>
           <div id="chart" class="chart-scroll" aria-describedby="chart-caption">加载中…</div>
           <div id="legend" class="legend" role="group" aria-label="图例，可切换系列"></div>
           <p id="chart-detail" class="chart-detail" role="status" aria-live="polite"></p>
-          <p id="chart-caption" class="muted chart-caption"></p>
         </section>
+        <section class="source-panel" aria-labelledby="source-title">
+          <div class="panel-head"><h3 id="source-title">来源占比</h3><div id="group" class="seg" role="group" aria-label="分组方式"><button type="button" data-group="model" aria-pressed="false">按模型</button><button type="button" data-group="plugin" aria-pressed="true">按插件</button></div></div>
+          <ol id="source-shares"></ol>
+          <dl class="overview-facts"><div><dt>请求数</dt><dd id="overview-calls">…</dd></div><div><dt>计价覆盖</dt><dd id="overview-priced">…</dd></div><div><dt>失败调用</dt><dd id="overview-failed">…</dd></div></dl>
+        </section>
+      </div>
+      <section class="budget-strip panel" aria-label="预算进度">
+        <div><h3>预算进度</h3><small>UTC+8 · 全部调用</small></div>
+        <div id="budget-progress"></div><button id="budget-open" type="button" class="text-button">预算设置</button>
+        <div id="budget-banner" role="status" hidden><span id="budget-notice"></span></div>
+      </section>
+      <section class="panel task-board" aria-labelledby="top-title">
+        <div class="panel-head"><h3 id="top-title">高费用任务</h3><div class="actions"><button type="button" id="inspect-anomaly" class="text-button">异常消耗</button><button type="button" id="all-tasks" class="text-button">查看全部任务</button></div></div>
+        <p class="muted" id="top-note"></p>
+        <table id="top-tasks" class="ledger" hidden>
+          <thead><tr><th scope="col">任务 / 最后调用</th><th scope="col">调用</th><th scope="col">Token</th><th scope="col">状态</th><th scope="col">估算费用</th></tr></thead>
+          <tbody id="top-body"></tbody>
+        </table>
+      </section>
+      <div class="panel overview-grid extras">
+      <section class="panel performance-panel">
+        <div class="panel-head"><h3>性能与覆盖</h3><div class="header-actions"><button type="button" id="coverage-open" class="text-button">查看数据覆盖</button><button type="button" id="performance-enable-details" class="text-button" hidden>前往开启调用明细</button></div></div>
+        <div class="performance-grid">
+          <div class="secondary-kpis">
+            <article class="secondary-metric"><div class="help-anchor secondary-label">平均 TPS<details class="context-help" data-help="tps"><summary aria-label="查看平均 TPS 计算方式"><svg aria-hidden="true" focusable="false" viewBox="0 0 20 20"><circle cx="10" cy="10" r="8"/><path d="M10 9v4.4m0-7.1v.2"/></svg></summary><div class="help-bubble"><strong>平均 TPS 怎么算？</strong><p>有输出 Token 和有效耗时的成功调用才参与计算。用这些调用的输出 Token 总数除以总耗时，不是逐次 TPS 的简单平均。</p></div></details></div><strong id="kpi-tps">…</strong><small id="kpi-tps-sub">输出 Token/秒</small></article>
+            <article class="secondary-metric"><div class="help-anchor secondary-label">缓存命中率<details class="context-help help-end" data-help="cache"><summary aria-label="查看缓存命中率计算方式"><svg aria-hidden="true" focusable="false" viewBox="0 0 20 20"><circle cx="10" cy="10" r="8"/><path d="M10 9v4.4m0-7.1v.2"/></svg></summary><div class="help-bubble"><strong>这两个缓存比例有什么区别？</strong><p>缓存命中率 = 缓存读取量 ÷ 输入总量。</p><p>缓存读取占总 Token 的比例以输入和输出之和为分母。两项都只使用缓存统计完整的样本。</p></div></details></div><strong id="kpi-cache">…</strong><small id="kpi-cache-sub">等待统计数据</small></article>
+          </div>
+          <dl id="performance" class="metrics performance-metrics"></dl>
+        </div>
+        <details class="usage-breakdown">
+          <summary>请求与费用细项</summary>
+          <dl class="usage-breakdown-values">
+            <div><dt>Token 用量</dt><dd id="kpi-total">…</dd></div>
+            <div><dt>请求数</dt><dd><strong id="kpi-calls">…</strong><small id="kpi-calls-sub">等待统计数据</small></dd></div>
+            <div><dt>估算费用 · USD（非账单）</dt><dd><strong id="kpi-cost">…</strong><span id="cost-coverage" class="coverage-notice" hidden></span></dd></div>
+            <div><dt>成功率</dt><dd><strong id="kpi-success">…</strong><small id="kpi-success-sub">不含取消</small></dd></div>
+          </dl>
+        </details>
+      </section>
         <section class="distribution-panel">
-          <div class="help-anchor help-heading"><h2>Token 构成</h2><details class="context-help" data-help="composition"><summary aria-label="查看 Token 总量说明"><svg aria-hidden="true" focusable="false" viewBox="0 0 20 20"><circle cx="10" cy="10" r="8"/><path d="M10 9v4.4m0-7.1v.2"/></svg></summary><div class="help-bubble"><strong>哪些 Token 计入总量？</strong><p>总量 = 未缓存输入 + 缓存读取 + 输出。</p><p>推理和缓存写入可能已包含在输入或输出中，因此不再重复计入总量。是否计费取决于提供方。</p></div></details></div>
+          <div class="help-anchor help-heading"><h3>Token 构成</h3><details class="context-help" data-help="composition"><summary aria-label="查看 Token 总量说明"><svg aria-hidden="true" focusable="false" viewBox="0 0 20 20"><circle cx="10" cy="10" r="8"/><path d="M10 9v4.4m0-7.1v.2"/></svg></summary><div class="help-bubble"><strong>哪些 Token 计入总量？</strong><p>总量 = 未缓存输入 + 缓存读取 + 输出。</p><p>推理和缓存写入可能已包含在输入或输出中，因此不再重复计入总量。是否计费取决于提供方。</p></div></details></div>
           <div class="distribution-layout"><div id="donut" class="composition-bar"></div><dl id="token-parts" class="metrics token-metrics"></dl></div>
           <dl id="token-extra" class="metrics token-extra" aria-label="补充 Token 统计"></dl>
         </section>
       </div>
-      <section class="panel performance-panel">
-        <div class="panel-head"><h2>性能与覆盖</h2><div class="header-actions"><button type="button" id="coverage-open" class="text-button">查看数据覆盖</button><button type="button" id="performance-enable-details" class="text-button" hidden>前往开启调用明细</button></div></div>
-        <div class="performance-grid">
-          <div class="secondary-kpis">
-            <article class="secondary-metric"><div class="help-anchor secondary-label">平均 TPS<details class="context-help" data-help="tps"><summary aria-label="查看平均 TPS 计算方式"><svg aria-hidden="true" focusable="false" viewBox="0 0 20 20"><circle cx="10" cy="10" r="8"/><path d="M10 9v4.4m0-7.1v.2"/></svg></summary><div class="help-bubble"><strong>平均 TPS 怎么算？</strong><p>有输出 Token 和有效耗时的成功调用才参与计算。用这些调用的输出 Token 总数除以总耗时，不是逐次 TPS 的简单平均。</p></div></details></div><strong id="kpi-tps">—</strong><small id="kpi-tps-sub">输出 Token/秒</small></article>
-            <article class="secondary-metric"><div class="help-anchor secondary-label">缓存命中率<details class="context-help help-end" data-help="cache"><summary aria-label="查看缓存命中率计算方式"><svg aria-hidden="true" focusable="false" viewBox="0 0 20 20"><circle cx="10" cy="10" r="8"/><path d="M10 9v4.4m0-7.1v.2"/></svg></summary><div class="help-bubble"><strong>这两个缓存比例有什么区别？</strong><p>缓存命中率 = 缓存读取量 ÷ 输入总量。</p><p>缓存读取占总 Token 的比例以输入和输出之和为分母。两项都只使用缓存统计完整的样本。</p></div></details></div><strong id="kpi-cache">—</strong><small id="kpi-cache-sub">等待统计数据</small></article>
-          </div>
-          <dl id="performance" class="metrics performance-metrics"></dl>
-        </div>
-      </section>
     </section>
     <section id="tab-analysis" role="tabpanel" aria-labelledby="tab-analysis-btn" tabindex="0" hidden>
       <section class="panel analysis-panel">
-        <div class="panel-head"><div><h2>用量排行</h2><p id="table-note" class="muted workbench-count"></p></div><label>排行维度<select id="analysis-group"><option value="plugins">来源插件</option><option value="models">模型</option><option value="providers">提供方</option></select></label></div>
-        <div id="table-scroll" class="table-scroll" role="region" aria-label="用量排行，可横向滚动" tabindex="0"><table id="table"><thead><tr><th scope="col">名称</th><th scope="col" id="th-tokens"><button type="button" id="sort-tokens">Token</button></th><th scope="col" id="th-calls"><button type="button" id="sort-calls">请求数</button></th><th scope="col" id="th-failed"><button type="button" id="sort-failed">失败数</button></th></tr></thead><tbody id="tbody"></tbody></table></div>
+        <div class="panel-head"><h2 id="analysis-title" class="sr-only">插件排行</h2><p id="table-note" class="muted workbench-count"></p></div>
+        <div id="table-scroll" class="table-scroll" role="region" aria-label="用量排行，可横向滚动" tabindex="0"><table id="table"><thead><tr><th scope="col">名称</th><th scope="col" id="th-tokens"><button type="button" id="sort-tokens">Token</button></th><th scope="col" id="th-calls"><button type="button" id="sort-calls">请求数</button></th><th scope="col" id="th-failed"><button type="button" id="sort-failed">失败数</button></th><th scope="col" id="th-estimated_cost"><button type="button" id="sort-estimated_cost">估算费用</button></th></tr></thead><tbody id="tbody"></tbody></table></div>
         <p id="empty" class="empty" hidden>当前范围没有用量记录。</p>
       </section>
     </section>
     <section id="tab-events" role="tabpanel" aria-labelledby="tab-events-btn" tabindex="0" hidden>
-      <section class="panel">
-        <div class="panel-head"><h2>请求明细</h2><div class="help-anchor actions export-actions"><button type="button" id="export-events">导出 CSV</button><details class="context-help help-end" data-help="export"><summary aria-label="查看 CSV 导出范围"><svg aria-hidden="true" focusable="false" viewBox="0 0 20 20"><circle cx="10" cy="10" r="8"/><path d="M10 9v4.4m0-7.1v.2"/></svg></summary><div class="help-bubble"><strong>CSV 包含什么？</strong><p>导出当前筛选范围内的调用明细，最多 5000 行。不含日汇总、会话标识、消息正文或密钥。</p></div></details></div></div>
+      <button type="button" class="text-button" id="bucket-back" hidden>返回原趋势</button>
+      <section class="panel" id="event-list">
+        <div class="panel-head"><div><h2>保留的调用</h2><p class="muted" id="event-totals"></p></div><div class="help-anchor actions export-actions"><button type="button" id="export-events">导出 CSV</button><details class="context-help help-end" data-help="export"><summary aria-label="查看 CSV 导出范围"><svg aria-hidden="true" focusable="false" viewBox="0 0 20 20"><circle cx="10" cy="10" r="8"/><path d="M10 9v4.4m0-7.1v.2"/></svg></summary><div class="help-bubble"><strong>CSV 包含什么？</strong><p>导出当前筛选范围内的调用明细，最多 5000 行。不含日汇总、会话标识、消息正文或密钥。</p></div></details></div></div>
         <p id="export-status" role="status" aria-live="polite"></p>
+        <details id="host-usage" class="host-usage">
+          <summary>AstrBot 宿主请求</summary>
+          <div class="host-usage-content">
+            <div class="host-usage-actions">
+              <p id="host-usage-scope" class="muted">最多显示最近 50 次上游请求尝试，用量以 Token 计。不受全局筛选影响，不并入插件统计或 CSV 导出。</p>
+              <button type="button" id="host-usage-refresh" aria-describedby="host-usage-scope">刷新宿主请求</button>
+            </div>
+            <p id="host-usage-status" role="status" aria-live="polite">尚未读取宿主请求。</p>
+            <div id="host-usage-scroll" class="table-scroll host-usage-scroll" role="region" aria-label="AstrBot 宿主请求记录，可横向滚动" tabindex="0" hidden>
+              <table class="host-usage-table">
+                <thead><tr><th scope="col">模型</th><th scope="col">结果</th><th scope="col">时间</th><th scope="col">提供方</th><th scope="col">来源插件</th><th scope="col" class="num">未缓存输入</th><th scope="col" class="num">缓存读取</th><th scope="col" class="num">输出</th></tr></thead>
+                <tbody id="host-usage-body"></tbody>
+              </table>
+            </div>
+          </div>
+        </details>
         <div id="events-empty" class="empty-state" hidden><svg class="icon empty-state-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="5" y="3" width="14" height="18" rx="2"/><path d="M9 8h6M9 12h6M9 16h3"/></svg><h3 id="events-empty-title">暂无调用明细</h3><p id="events-empty-description">开启调用明细后，后续调用会显示在这里。</p><button type="button" id="events-enable-details" class="primary">前往采集设置</button></div>
-        <div class="workbench-event-tools"><details class="column-options"><summary>表格列设置</summary><div id="event-columns" class="column-controls"></div></details>
-        <div id="events-pager" class="pager event-pager" hidden><button type="button" id="page-prev">上一页</button><span id="page-note" tabindex="-1" role="status" aria-live="polite"></span><button type="button" id="page-next">下一页</button><label>每页<select id="page-size"><option value="20">20</option><option value="50" selected>50</option><option value="100">100</option><option value="200">200</option></select></label></div>
+        <div class="workbench-event-tools">
+          <details class="column-options"><summary>表格列设置</summary><div id="event-columns" class="column-controls"></div></details>
+          <div id="events-pager" class="pager event-pager events-pagination-group" role="group" aria-label="请求明细分页" hidden>
+            <span id="page-note" tabindex="-1" role="status" aria-live="polite"></span>
+            <button type="button" id="page-prev">上一页</button>
+            <button type="button" id="page-next">下一页</button>
+            <label>每页<select id="page-size"><option value="20">20</option><option value="50" selected>50</option><option value="100">100</option><option value="200">200</option></select></label>
+          </div>
         </div>
         <p class="muted scroll-hint">横向滚动查看其余列</p>
         <div id="events-table-scroll" class="table-scroll" role="region" aria-label="请求明细，可横向滚动" tabindex="0" hidden><table id="events-table"><thead id="events-head"></thead><tbody id="events-body"></tbody></table></div>
         <div id="events-end-pager" class="pager event-end-pager" aria-label="明细表末尾分页" hidden><button type="button" id="page-end-prev">上一页</button><button type="button" id="page-end-next">下一页</button></div>
       </section>
+      <section class="panel event-receipt" id="event-receipt" hidden aria-labelledby="receipt-title">
+        <div class="panel-head"><h2 id="receipt-title" tabindex="-1">请求详情</h2><button id="receipt-back" type="button">返回明细</button></div>
+        <dl id="receipt-data"></dl>
+      </section>
     </section>
     <section id="tab-prices" role="tabpanel" aria-labelledby="tab-prices-btn" tabindex="0" hidden>
       <section class="panel price-panel" aria-labelledby="workbench-prices-title">
-        <h2 id="workbench-prices-title" class="workbench-page-title">价格统计</h2>
+        <h2 id="workbench-prices-title" class="workbench-page-title sr-only">价格统计</h2>
         <div class="price-topline">
-          <div class="price-total"><span class="metric-label">估算费用 · USD（非账单）</span><strong id="price-total">—</strong><p id="price-summary" class="muted">加载价格统计…</p></div>
+          <div class="price-total"><span class="metric-label">估算费用 · USD（非账单）</span><strong id="price-total">…</strong><p id="price-summary" class="muted">加载价格统计…</p></div>
           <div class="price-toolbar">
             <div class="price-query"><label><span class="sr-only">价格列表范围</span><select id="price-view" aria-label="价格列表范围"><option value="used" selected>已用模型</option><option value="all">全部目录</option></select></label>
               <label class="price-search"><span class="sr-only">搜索模型或提供方</span><input id="price-search" type="search" placeholder="模型或提供方" aria-label="搜索模型或提供方" /></label></div>
@@ -117,28 +202,63 @@
           <div class="price-editor-actions"><button type="button" id="price-save" class="primary" aria-describedby="price-scope-note">保存手工覆盖</button><button type="button" id="price-remove" class="danger" disabled>删除手工覆盖</button><span id="price-edit-status" role="status" aria-live="polite"></span></div>
         </section>
         <p class="muted scroll-hint">横向滚动查看调用数和单价</p>
+        <p id="price-match" class="muted" role="status"></p>
         <div class="table-scroll price-scroll" role="region" aria-label="模型用量与价格，可横向滚动" tabindex="0"><table id="price-table"><thead><tr><th scope="col">模型</th><th scope="col" class="num">估算成本</th><th scope="col">操作</th><th scope="col" class="num">调用数</th><th scope="col" class="num">Token</th><th scope="col" class="num">输入价 ($/1M)</th><th scope="col" class="num">输出价 ($/1M)</th><th scope="col" class="num">缓存读取价 ($/1M)</th><th scope="col" class="num">缓存写入价 ($/1M)</th></tr></thead><tbody id="prices-body"></tbody></table></div>
         <div id="price-pager" class="pager price-pager"><span id="price-page-note" role="status" aria-live="polite"></span><button type="button" id="price-prev">上一页</button><button type="button" id="price-next">下一页</button></div>
       </section>
     </section>
     <section id="tab-log" role="tabpanel" aria-labelledby="tab-log-btn" tabindex="0" hidden>
       <section class="panel">
-        <div class="panel-head"><h2>调用日志</h2><div class="actions"><button type="button" id="log-refresh">刷新日志</button><button type="button" id="log-export" aria-describedby="log-privacy log-export-scope" disabled>导出原文</button></div></div>
+        <div class="panel-head">
+          <h2>调用日志</h2>
+          <div class="actions log-header-actions">
+            <button type="button" id="log-refresh">刷新日志</button>
+            <button type="button" id="log-export" aria-describedby="log-export-scope" disabled>导出原文</button>
+            <p id="log-export-scope" class="muted">导出本次读取的全部原文，按输入 Token 降序。<span id="log-privacy">原文含会话标识，分享前请脱敏。</span></p>
+          </div>
+        </div>
         <div class="log-actions">
           <label>视图<select id="log-view"><option value="readable">阅读</option><option value="raw">原文</option></select></label>
           <label>顺序<select id="log-order"><option value="recent">最新优先</option><option value="input">输入量优先</option></select></label>
           <div class="log-limit"><span id="log-limit-label">读取最近</span><div id="log-size" class="seg" role="group" aria-labelledby="log-limit-label"><button type="button" data-tail="200" aria-pressed="true">200 条</button><button type="button" data-tail="1000" aria-pressed="false">1000 条</button><button type="button" data-tail="5000" aria-pressed="false">5000 条</button></div></div>
           <label id="log-wrap-control" class="inline-check" hidden><input id="log-wrap" type="checkbox">自动换行</label>
         </div>
-        <div class="log-status-line"><p id="log-status" role="status" aria-live="polite">尚未读取调用日志。</p><p id="log-privacy" class="muted">原文含会话标识，分享前请脱敏。</p></div>
+        <div class="log-status-line"><p id="log-status" role="status" aria-live="polite">尚未读取调用日志。</p></div>
         <p id="log-note" class="muted log-progress" aria-live="polite"></p>
-        <p id="log-export-scope" class="sr-only">导出本次读取的全部原文，按输入 Token 降序。</p>
         <p id="log-export-status" class="muted" role="status"></p>
         <div id="log-column-labels" class="log-entry-summary log-column-labels" aria-hidden="true" hidden><span>时间</span><span>模型</span><span>来源 / 提供方</span><span>Token</span><span>耗时</span><span class="log-result">结果</span></div>
         <div id="log-reader" aria-label="可展开的调用记录"></div>
         <button type="button" id="log-more" hidden>显示更多</button>
         <pre id="log-body" class="log" tabindex="0" aria-label="调用日志原始文本" hidden></pre>
       </section>
+    </section>
+    <section id="tab-operations" role="tabpanel" aria-labelledby="tab-operations-btn" tabindex="0" hidden>
+      <div class="panel-head"><h2 id="ops-title">运行分析</h2><label id="ops-period">比较范围 <select id="ops-days"><option value="1">1 天</option><option value="7" selected>7 天</option><option value="30">30 天</option></select></label></div>
+      <section id="ops-reconcile" aria-label="核对首页、运行分析和插件总览" hidden>
+        <div class="ops-reconcile-controls">
+          <label>核对时段
+            <select id="reconcile-period">
+              <option value="today">首页今天</option>
+              <option value="yesterday">首页昨天</option>
+              <option value="date">指定服务器日期</option>
+              <option value="analysis">运行分析本期（UTC）</option>
+            </select>
+          </label>
+          <label id="reconcile-date-label" hidden>服务器日期<input type="date" id="reconcile-date" min="2000-01-01" /></label>
+          <button type="button" id="reconcile-refresh">重新核对</button>
+        </div>
+        <p id="reconcile-status" class="ops-range" role="status" aria-live="polite"></p>
+        <div id="reconcile-report"></div>
+      </section>
+      <p id="ops-status" role="status" aria-live="polite"></p>
+      <div id="ops-root"></div><section id="ops-scenarios" aria-label="情景对照"></section><section id="ops-archive" aria-label="逐日线路档案"></section><section id="ops-changebook" aria-label="变更与快照"></section><section id="ops-diagnostics" aria-label="手动模型实验"></section>
+    </section>
+    <section id="tab-costs" role="tabpanel" aria-labelledby="tab-costs-btn" tabindex="0" hidden>
+      <div class="panel-head"><h2 id="cost-title">单次任务</h2>
+        <label id="cost-period">统计范围<select id="cost-days"><option value="1">今天</option><option value="7" selected>近 7 天</option><option value="30">近 30 天</option></select></label>
+      </div>
+      <p id="cost-status" class="cost-meta" role="status" aria-live="polite"></p>
+      <div id="cost-results" aria-busy="false"></div>
     </section>
     <section id="tab-manage" role="tabpanel" aria-labelledby="tab-manage-btn" tabindex="0" hidden>
       <h2 class="workbench-page-title">数据管理</h2>
@@ -173,7 +293,13 @@
     </section>
   </main>
   <script src="/api/plugin/page/bridge-sdk.js"></script>
-  <script src="./dashboard.js?v=1.0.1"></script>
-  <script src="./app.js?v=1.0.1"></script>
+  <script src="./dashboard.js?v=1.3.1"></script>
+  <script src="./scenarios.js?v=1.3.1"></script>
+  <script src="./operations.js?v=1.3.1"></script>
+  <script src="./archive.js?v=1.3.1"></script>
+  <script src="./changebook.js?v=1.3.1"></script>
+  <script src="./diagnostics.js?v=1.3.1"></script>
+  <script src="./costs.js?v=1.3.1"></script>
+  <script src="./app.js?v=1.3.1"></script>
 </body>
 </html>

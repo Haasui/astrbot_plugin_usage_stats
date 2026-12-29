@@ -501,8 +501,41 @@ def test_raw_usage_detail_variants_preserve_unknowns() -> None:
     assert usage_from(None, response).cache_write == 3
 
 
+def test_openai_first_choice_usage_fills_only_an_empty_normalized_result() -> None:
+    empty = SimpleNamespace(input_other=0, input_cached=0, output=0)
+    report = {"prompt_tokens": 960, "completion_tokens": 40,
+              "prompt_tokens_details": {"cached_tokens": 160},
+              "completion_tokens_details": {"reasoning_tokens": 10}}
+    choice = SimpleNamespace(usage=report)
+    raw = SimpleNamespace(usage=None, choices=[choice, choice])
+    response = SimpleNamespace(raw_completion=raw)
+    assert usage_from(empty, response) == Usage(800, 160, 40, 1, reasoning=10, usage_reported=1)
+    assert empty.input_other == 0 and raw.usage is None
+    known = SimpleNamespace(input_other=3, input_cached=2, output=1)
+    assert usage_from(known, response).total == 6
+    raw.usage = {"prompt_tokens": 0, "completion_tokens": 0}
+    assert usage_from(empty, response) == Usage(usage_reported=1)
+    raw.usage = None
+    choice.usage = SimpleNamespace(prompt_tokens=20, completion_tokens=4,
+                                   prompt_tokens_details=SimpleNamespace(cached_tokens=0))
+    assert usage_from(empty, response) == Usage(20, 0, 4, 1, usage_reported=1)
+
+
+def test_openai_absent_or_invalid_usage_is_not_a_reported_zero() -> None:
+    empty = {"input_other": 0, "input_cached": 0, "output": 0}
+    for bad in (None, {"total_tokens": 50}, {"prompt_tokens": 20},
+                {"prompt_tokens": True, "completion_tokens": 8},
+                {"prompt_tokens": 20, "completion_tokens": 8, "prompt_tokens_details": {"cached_tokens": 21}}):
+        response = {"raw_completion": {"usage": None, "choices": [{"usage": bad}]}}
+        assert usage_from(empty, response) == Usage()
+    assert usage_from(empty, {"raw_completion": {"object": "response", "usage": None}}) == Usage()
+    assert usage_from(empty, {"raw_completion": None}).usage_reported == 1
+
+
 def main() -> None:
     cases = [
+        test_openai_first_choice_usage_fills_only_an_empty_normalized_result,
+        test_openai_absent_or_invalid_usage_is_not_a_reported_zero,
         test_raw_usage_detail_variants_preserve_unknowns,
         test_usage_extensions_preserve_positions_and_total,
         test_usage_extensions_only_use_proven_raw_fields,

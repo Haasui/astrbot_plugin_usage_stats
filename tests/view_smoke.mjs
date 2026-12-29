@@ -65,8 +65,9 @@ const sample = {
   collection: { detail_enabled: false, detail_available: true, detail_error: "", patched_count: 4, pending: 2, dropped: 1, wrapped_methods: ["LiveProvider.text_chat", "LiveProvider.text_chat_stream"] }
 };
 const clone = value => structuredClone(value);
-function boot({ get, post, dark = true, alias = false } = {}) {
+function boot({ get, post, dark = true, alias = false, stored = null } = {}) {
   const registry = parse(), intervals = [], timers = [], gets = [], posts = [], downloads = [], store = new Map();
+  if (stored !== null) store.set("astrbot_usage_stats_tab", stored);
   const byId = id => { assert.ok(registry.has(id), "unknown DOM id: " + id); return registry.get(id); };
   const doc = { documentElement: node("html"), hidden: false, addEventListener() {}, getElementById: byId, createElement: node, createElementNS: (_ns, tag) => node(tag), createTextNode: text => { const n = node("#text"); n.textContent = text; return n; } };
   doc.activeElement = null;
@@ -80,7 +81,7 @@ function boot({ get, post, dark = true, alias = false } = {}) {
   const context = vm.createContext({ window: win, document: doc, Blob, URL: { createObjectURL: blob => { downloads.push(blob); return "blob:test"; }, revokeObjectURL() {} },
     setInterval: fn => intervals.push(fn), setTimeout: (fn, delay) => { timers.push({ fn, delay }); if (delay <= 500) queueMicrotask(fn); return timers.length; }, clearTimeout: id => { if (timers[id - 1]) timers[id - 1].canceled = true; } });
   vm.runInContext(helper, context); vm.runInContext(source, context);
-  return { byId, doc, gets, posts, downloads, intervals, timers, bridge, tab(name) { fire(byId("tabs"), "click", { target: byId("tab-" + name + "-btn") }); }, filter(key, value) { byId("filter-" + key).value = value; fire(byId("filter-" + key), "change"); } };
+  return { byId, doc, gets, posts, downloads, intervals, timers, bridge, tab(name) { fire(byId(name === "stats" ? "tabs" : "subtabs"), "click", { target: byId("tab-" + name + "-btn") }); }, filter(key, value) { byId("filter-" + key).value = value; fire(byId("filter-" + key), "change"); } };
 }
 const flush = async () => { for (let i = 0; i < 30; i++) await Promise.resolve(); };
 const app = boot();
@@ -115,7 +116,7 @@ assert.equal(app.gets.length, beforeLegend); assert.equal(app.byId("kpi-total").
 fire(app.byId("sort-calls"), "click"); assert.equal(app.byId("tbody").children[0].children[0].textContent, "主对话 / 其他"); assert.equal(app.byId("th-calls").getAttribute("aria-sort"), "descending");
 fire(app.byId("sort-calls"), "click"); assert.equal(app.byId("tbody").children[0].children[0].textContent, "Angel"); assert.equal(app.byId("th-calls").getAttribute("aria-sort"), "ascending");
 fire(app.byId("tbody").children[0].children[0].children[0], "click"); await flush(); assert.equal(app.gets.at(-1).params.plugin, "angel");
-app.byId("analysis-group").value = "models"; fire(app.byId("analysis-group"), "change");
+app.tab("models");
 fire(app.byId("tbody").children[0].children[0].children[0], "click"); await flush(); assert.equal(app.gets.at(-1).params.model, "raw|R1"); assert.equal(app.gets.at(-1).params.plugin, "angel");
 // Group switch affects chart and request query, but not numerical KPI definitions.
 fire(app.byId("group"), "click", { target: app.byId("group").children[0] }); await flush(); assert.equal(app.gets.at(-1).params.group, "model"); assert.match(app.byId("legend").textContent, /R1/);
@@ -142,11 +143,17 @@ outputControl.children[1].value = "222"; fire(outputControl.children[1], "change
 let outputHeader = app.byId("events-head").children[0].children.find(c => c.textContent === "输出"); assert.equal(outputHeader.style.width, "222px");
 outputControl.children[0].children[0].checked = false; fire(outputControl.children[0].children[0], "change"); assert.ok(!app.byId("events-head").textContent.includes("输出"));
 fire(app.byId("refresh"), "click"); await flush(); assert.ok(!app.byId("events-head").textContent.includes("输出"));
-// Tabs expose selected state, roving focus and all six panels.
+// Move within each navigation level and restore the last selected route per group.
+app.tab("stats");
 fire(app.byId("tabs"), "keydown", { target: app.byId("tab-stats-btn"), key: "ArrowRight" });
-assert.equal(app.byId("tab-analysis-btn").getAttribute("aria-selected"), "true"); assert.equal(app.byId("tab-stats-btn").tabIndex, -1); assert.equal(app.byId("tab-analysis").hidden, false); assert.equal(app.byId("tab-analysis-btn").focused, true);
-fire(app.byId("tabs"), "keydown", { target: app.byId("tab-analysis-btn"), key: "End" }); assert.equal(app.byId("tab-manage").hidden, false);
-fire(app.byId("tabs"), "keydown", { target: app.byId("tab-manage-btn"), key: "Home" }); assert.equal(app.byId("tab-stats").hidden, false);
+assert.equal(app.byId("group-usage-btn").getAttribute("aria-pressed"), "true");
+assert.equal(app.byId("tab-stats-btn").tabIndex, -1); assert.equal(app.byId("tab-analysis").hidden, false);
+assert.equal(app.byId("group-usage-btn").focused, true); assert.equal(app.byId("tab-models-btn").getAttribute("aria-selected"), "true");
+fire(app.byId("subtabs"), "keydown", { target: app.byId("tab-models-btn"), key: "ArrowLeft" });
+assert.equal(app.byId("tab-analysis-btn").getAttribute("aria-selected"), "true");
+fire(app.byId("tabs"), "keydown", { target: app.byId("group-usage-btn"), key: "End" }); assert.equal(app.byId("tab-prices").hidden, false);
+fire(app.byId("subtabs"), "keydown", { target: app.byId("tab-prices-btn"), key: "End" }); assert.equal(app.byId("tab-manage").hidden, false);
+fire(app.byId("tabs"), "keydown", { target: app.byId("group-admin-btn"), key: "Home" }); assert.equal(app.byId("tab-stats").hidden, false);
 // Custom local datetime inputs are serialized as timezone-qualified ISO, end excluded.
 app.byId("range").value="custom"; fire(app.byId("range"), "change"); await flush(); assert.equal(app.byId("custom-range").hidden,false);
 fire(app.byId("apply-range"),"click"); await flush(); assert.match(app.byId("filter-note").textContent,/有效/);
@@ -241,6 +248,22 @@ const pending = []; const race = boot({ get: () => new Promise((resolve, reject)
 fire(race.byId("refresh"), "click"); await flush(); assert.equal(pending.length, 2); assert.match(race.byId("status-text").textContent, /加载/);
 const newer = clone(sample); newer.overview.tokens = 111111; pending[1].resolve(newer); await flush(); pending[0].resolve(sample); await flush(); assert.equal(race.byId("kpi-total").textContent, "111,111");
 const broken = boot({ get: () => Promise.reject(new Error("bridge down")), alias: true }); await flush(); assert.match(broken.byId("chart").textContent, /无法读取/); assert.equal(broken.byId("table").hidden, true); assert.match(broken.byId("status-text").textContent, /读取失败/);
+// Do not make an unavailable service look like an empty ledger or expose raw host errors.
+{
+  let problem = "未找到该路由";
+  const ui = boot({ get: () => problem ? Promise.reject(new Error(problem)) : clone(sample) });
+  await flush();
+  assert.match(ui.byId("app-feedback").textContent, /重载/);
+  assert.equal(ui.byId("all-tasks").hidden, true);
+  assert.equal(ui.byId("trend-total").textContent, "—");
+  problem = "统计查询失败，请稍后重试"; ui.byId("refresh").click(); await flush();
+  assert.match(ui.byId("app-feedback").textContent, /详细统计查询失败/);
+  problem = "private-path-do-not-expose"; ui.byId("refresh").click(); await flush();
+  assert.doesNotMatch(ui.byId("status").getAttribute("title") + ui.byId("app-feedback").textContent, /private-path/);
+  problem = ""; ui.byId("refresh").click(); await flush();
+  assert.equal(ui.byId("app-feedback").hidden, true); assert.equal(ui.byId("trend-total").textContent, "259,212");
+  assert.equal(ui.posts.length, 0);
+}
 const unknownSample = clone(sample); Object.assign(unknownSample.overview, { tps: null, success_rate: null, cache_hit_rate: null, estimated_cost: null });
 const unknown = boot({ get: () => unknownSample, dark: false }); await flush(); for (const id of ["kpi-tps", "kpi-success", "kpi-cache", "kpi-cost"]) assert.equal(unknown.byId(id).textContent, "—"); assert.equal(unknown.doc.documentElement.getAttribute("data-theme"), "light");
 assert.equal(unknown.byId("kpi-cache-sub").textContent, "无完整缓存样本");
@@ -341,7 +364,7 @@ for (const [state, text] of [["disabled", "未启用"], ["empty", "暂无"], ["u
 }
 const logFail = boot({ get: (_path, q) => q.tail ? Promise.reject(new Error("bad")) : clone(sample) }); await flush(); logFail.tab("log"); await flush(); assert.match(logFail.byId("log-status").textContent, /读取失败/); assert.equal(logFail.byId("log-refresh").disabled, false);
 const injection = clone(sample); injection.analysis.plugins[0].label = '<img src=x onerror="boom">'; injection.coverage.warnings = ['<script>boom</script>']; const safe = boot({ get: () => injection }); await flush(); assert.match(safe.byId("tbody").textContent, /<img/); assert.equal(safe.byId("tbody").children[0].children[0].children[0].children.length, 0);
-console.log("View smoke: six tabs, unified filters, chart/keyboard/arithmetic, sorting, details/columns/pagination, prices, coverage, export, themes, reset safeguards and bounded-log regressions passed.");
+console.log("View smoke: five navigation groups, unified filters, chart/keyboard/arithmetic, sorting, details/columns/pagination, prices, coverage, export, themes, reset safeguards and bounded-log regressions passed.");
 
 // Feed an actual HTTP query response into the UI renderer when a synthetic fixture is supplied.
 if (process.env.ASTRBOT_USAGE_FIXTURE) {
@@ -354,7 +377,7 @@ if (process.env.ASTRBOT_USAGE_FIXTURE) {
   assert.ok(displayed.children[0].textContent.includes(first.model));
   assert.equal(displayed.children[1].textContent, first.calls.toLocaleString("en-US"));
   assert.equal(live.byId("price-total").getAttribute("title"), "$" + actual.pricing.total_cost.toLocaleString("en-US", { maximumFractionDigits: 6 }));
-  assert.equal(live.byId("price-total").textContent, "$" + actual.pricing.total_cost.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 }));
+  assert.equal(live.byId("price-total").textContent, "$" + actual.pricing.total_cost.toLocaleString("en-US", { maximumFractionDigits: 6 }));
   assert.match(live.byId("status-text").textContent, /采集中/);
   assert.doesNotMatch(live.byId("price-status").textContent, /未保存/);
   console.log("Actual HTTP dashboard-to-UI pricing projection passed.");
@@ -577,3 +600,235 @@ inflightFocus.intervals[0](); await flush(); const currentGraph=inflightFocus.by
 const currentBar=currentGraph.children.find(n=>n.getAttribute("class")==="chart-bar"); currentBar.focus(); finishAuto(clone(sample)); await flush();
 assert.equal(inflightFocus.byId("chart").children[0],currentGraph); assert.equal(inflightFocus.doc.activeElement,currentBar); assert.doesNotMatch(inflightFocus.byId("status-text").textContent,/加载中/);
 console.log("In-flight auto-update focus preservation passed.");
+
+// The brief describes only the applied payload: known zero cost and missing price are distinct.
+{
+  const briefData = clone(sample);
+  const brief = boot({ get: () => clone(briefData) });
+  const story = () => brief.byId("usage-story").textContent;
+  const meta = () => brief.byId("usage-story-meta").textContent;
+  assert.equal(story(), ""); assert.equal(meta(), "");
+  await flush();
+  assert.match(story(), /259,212\s*Token/);
+  assert.match(story(), /43\.4%/);
+  assert.match(meta(), /69\s*次/);
+  assert.match(meta(), /\$0(?![\d.])/);
+  assert.match(meta(), /已计价\s*2\s*\/\s*5\s*次/);
+  Object.assign(briefData.overview, {
+    calls: 5, tokens: 1031, input_cached: null, cache_share: 0.97,
+    estimated_cost: null, priced_calls: 0, unpriced_calls: 5
+  });
+  brief.filter("model", "other");
+  await flush();
+  assert.equal(brief.gets.at(-1).params.model, "other");
+  assert.match(story(), /1,031\s*Token/);
+  assert.doesNotMatch(story(), /%|259,212/);
+  assert.match(meta(), /5\s*次/);
+  assert.match(meta(), /未计价/);
+  assert.doesNotMatch(meta(), /\$0|69\s*次/);
+}
+
+// Exercise the same keystroke path whether the SVG handler lives on the bar or its ancestor.
+function pressKey(target, key) {
+  let handled = false;
+  for (let n = target; n; n = n.parentNode) {
+    fire(n, "keydown", { target, key, preventDefault() { handled = true; } });
+  }
+  return handled;
+}
+function localInput(iso) {
+  const date = new Date(iso);
+  return new Date(+date - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
+}
+
+// Clicking a daily bucket or activating coarse/hourly buckets by keyboard starts one new query.
+// Dates come from timestamps, not displayed labels, and custom edges must not widen the query.
+for (const { key, granularity, starts, index, customRange, expected } of [
+  { granularity: "day", starts: ["2026-10-16T00:00:00+08:00"], index: 0,
+    expected: ["2026-10-15T16:00:00.000Z", "2026-10-16T16:00:00.000Z"] },
+  { key: "Enter", granularity: "day", starts: ["2026-10-16T00:00:00+08:00", "2026-10-18T00:00:00+08:00"], index: 1,
+    expected: ["2026-10-17T16:00:00.000Z", "2026-10-19T16:00:00.000Z"] },
+  { key: " ", granularity: "hour", starts: ["2026-10-16T08:00:00+08:00", "2026-10-16T09:00:00+08:00"], index: 0,
+    customRange: ["2026-10-16T00:30:00.000Z", "2026-10-16T01:20:00.000Z"],
+    expected: ["2026-10-16T00:30:00.000Z", "2026-10-16T01:00:00.000Z"] }
+]) {
+  const data = clone(sample);
+  data.granularity = granularity;
+  data.timeline = starts.map((iso, i) => ({ ...data.timeline[i], timestamp: Date.parse(iso) / 1000, label: "显示标签 " + (i + 1) }));
+  const drill = boot({ get: (_path, q) => {
+    const payload = clone(data);
+    payload.events.page = q.page;
+    if (q.start === expected[0] && q.end === expected[1]) payload.events.items[0].tokens = 12345;
+    return payload;
+  } });
+  await flush();
+  const filters = { model: "raw|R1", plugin: "angel", provider: "openai", result: "success" };
+  for (const [filter, value] of Object.entries(filters)) {
+    drill.filter(filter, value); await flush();
+  }
+  const groups = drill.byId("group"); fire(groups, "click", { target: groups.children[0] }); await flush();
+  drill.tab("events");
+  drill.byId("page-size").value = "20"; fire(drill.byId("page-size"), "change"); await flush();
+  if (customRange) {
+    drill.byId("range").value = "custom"; fire(drill.byId("range"), "change");
+    drill.byId("start").value = localInput(customRange[0]); drill.byId("end").value = localInput(customRange[1]);
+    fire(drill.byId("apply-range"), "click"); await flush();
+    assert.deepEqual([drill.gets.at(-1).params.start, drill.gets.at(-1).params.end], customRange);
+  }
+  fire(drill.byId("page-next"), "click"); await flush();
+  assert.equal(drill.gets.at(-1).params.page, 2);
+  drill.tab("stats");
+  const graph = drill.byId("chart").children[0];
+  const bucket = graph.children.filter(n => n.getAttribute("class") === "chart-bar")[index];
+  assert.equal(bucket.getAttribute("role"), "button");
+  const reads = drill.gets.length;
+  if (key) {
+    const firstBar = graph.children.find(n => n.getAttribute("class") === "chart-bar");
+    firstBar.focus();
+    if (index) assert.equal(pressKey(firstBar, "ArrowRight"), true);
+    assert.equal(drill.doc.activeElement, bucket);
+    assert.equal(drill.gets.length, reads, "focus and arrow navigation must not query or switch tabs");
+    assert.equal(drill.byId("tab-stats").hidden, false);
+    assert.equal(pressKey(bucket, key), true);
+  } else fire(bucket, "click");
+  await flush();
+  assert.equal(drill.gets.length, reads + 1);
+  const { path, params } = drill.gets.at(-1);
+  assert.equal(path, "stats"); assert.equal(params.view, "dashboard");
+  assert.deepEqual([params.start, params.end], expected);
+  assert.equal(params.days, 0); assert.equal(params.page, 1); assert.equal(params.page_size, 20); assert.equal(params.group, "model");
+  for (const [filter, value] of Object.entries(filters)) assert.equal(params[filter], value, filter + " filter was lost while drilling down");
+  assert.equal(drill.byId("tab-events").hidden, false);
+  assert.equal(drill.byId("tab-events-btn").getAttribute("aria-selected"), "true");
+  assert.equal(drill.doc.activeElement, drill.byId("tab-events-btn"));
+  assert.match(drill.byId("events-body").textContent, /12,345/);
+}
+
+// An otherwise readable date label is not a substitute for an authoritative timestamp.
+{
+  const undated = clone(sample);
+  undated.timeline = [{ ...sample.timeline[0], timestamp: null, label: "2026-10-16" }];
+  const chart = boot({ get: () => clone(undated) }); await flush();
+  const bucket = chart.byId("chart").children[0].children.find(n => n.getAttribute("class") === "chart-bar");
+  assert.notEqual(bucket.getAttribute("role"), "button");
+  assert.doesNotMatch(chart.byId("chart-caption").textContent, /请求明细/);
+  fire(bucket, "click"); pressKey(bucket, "Enter"); await flush();
+  assert.equal(chart.gets.length, 1);
+  assert.equal(chart.byId("tab-stats").hidden, false);
+}
+console.log("Usage brief and trend drill-down: applied coverage, missing price, click/Enter/Space, time bounds and preserved filters passed.");
+
+// Host requests are an opt-in reader, never a source for the plugin's stats, export or paging.
+{
+  const model = '<img src="literal-test-model">';
+  const stamp = "2026-10-16T00:00:17.000Z";
+  const known = { created_at: stamp, model, provider_id: "host-test-provider", plugin_id: null,
+    status: "completed", input_other: 1200, input_cached: 0, output: null,
+    conversation_id: "private-conversation", umo: "private-umo", id: "private-row-id", prompt: "private-prompt" };
+  const rows = [known, { model: "fallback-model", created_at: "not-an-iso-date", status: "constructor", plugin_id: "host-test-plugin" },
+    { status: "aborted" }, { status: "error" },
+    ...Array.from({ length: 50 }, (_, i) => ({ model: "extra-model-" + i, input_other: i }))];
+  let finish;
+  let response = () => new Promise(resolve => { finish = resolve; });
+  const host = boot({ get(path, q) {
+    if (path === "host_usage") return typeof response === "function" ? response() : clone(response);
+    if (q.view === "export") return { csv: "model,tokens\nplugin-model,1\n", returned: 1, total: 1 };
+    return clone(sample);
+  } });
+  const panel = host.byId("host-usage"), refresh = host.byId("host-usage-refresh");
+  const status = host.byId("host-usage-status"), scroller = host.byId("host-usage-scroll"), body = host.byId("host-usage-body");
+  const hostReads = () => host.gets.filter(call => call.path === "host_usage");
+  await flush(); host.tab("events");
+  host.filter("model", "other"); await flush();
+  fire(host.byId("page-next"), "click"); await flush();
+  assert.equal(host.gets.at(-1).params.page, 2);
+  assert.equal(panel.hasAttribute("open"), false); assert.equal(scroller.hidden, true);
+  fire(refresh, "click"); await flush(); assert.equal(hostReads().length, 0);
+  const pluginDetails = host.byId("events-body").textContent;
+
+  panel.open = true; fire(panel, "toggle"); await flush();
+  assert.deepEqual(hostReads(), [{ path: "host_usage", params: {} }]);
+  assert.match(status.textContent, /正在读取/); assert.equal(refresh.getAttribute("aria-disabled"), "true");
+  fire(refresh, "click"); panel.open = false; fire(panel, "toggle"); panel.open = true; fire(panel, "toggle");
+  await flush(); assert.equal(hostReads().length, 1, "duplicate actions must not start another in-flight read");
+  finish({ available: true, rows }); await flush();
+  assert.equal(refresh.hasAttribute("aria-disabled"), false); assert.equal(scroller.hidden, false);
+  assert.equal(body.children.length, 50); assert.match(status.textContent, /最近 50 条/);
+  const cells = i => body.children[i].children.map(cell => cell.textContent);
+  assert.equal(cells(0)[0], model); assert.equal(body.children[0].children[0].children.length, 0);
+  assert.deepEqual(cells(0).slice(3), ["host-test-provider", "未知", "1,200", "0", "—"]);
+  assert.equal(cells(0)[1], "已完成");
+  assert.equal(body.children[0].children[2].children[0].getAttribute("datetime"), stamp);
+  assert.deepEqual(cells(1).slice(1), ["未知", "—", "—", "host-test-plugin", "—", "—", "—"]);
+  assert.equal(cells(2)[1], "中止"); assert.equal(cells(3)[1], "出错");
+  assert.doesNotMatch(body.textContent, /private-|主对话|constructor|extra-model-46/);
+  assert.equal(host.byId("events-body").textContent, pluginDetails);
+
+  // Global refresh/filter and CSV export do not read host records or clear their snapshot.
+  fire(host.byId("refresh"), "click"); await flush();
+  host.filter("result", "success"); await flush();
+  fire(host.byId("export-events"), "click"); await flush();
+  assert.equal(hostReads().length, 1); assert.equal(body.children.length, 50);
+  const csvRequest = host.gets.at(-1);
+  assert.equal(csvRequest.path, "stats"); assert.equal(csvRequest.params.view, "export");
+  assert.equal(csvRequest.params.model, "other"); assert.equal(csvRequest.params.result, "success");
+  assert.doesNotMatch(await host.downloads.at(-1).text(), /host-test-provider|private-/);
+  panel.open = false; fire(panel, "toggle"); panel.open = true; fire(panel, "toggle");
+  await flush(); assert.equal(hostReads().length, 1);
+
+  for (const [reply, notice] of [
+    [{ available: false, rows: [], reason: "unsupported" }, /版本不提供/],
+    [{ available: true, rows: [] }, /暂无宿主请求记录/],
+    [{ available: false, rows: [], reason: "error" }, /无法读取.*重试/],
+    [() => Promise.reject(new Error("private-backend-path")), /无法读取.*重试/]
+  ]) {
+    response = reply; fire(refresh, "click"); await flush();
+    assert.match(status.textContent, notice);
+    assert.doesNotMatch(status.textContent, /private-backend-path/);
+    assert.equal(scroller.hidden, true); assert.equal(body.children.length, 0);
+  }
+  assert.equal(hostReads().length, 5);
+  assert.ok(hostReads().every(call => Object.keys(call.params).length === 0));
+}
+console.log("Optional host request reader: manual-only fetch, isolated filters/export, bounded text-safe rows, and recovery states passed.");
+
+// Five groups preserve old saved pane names; unknown values cannot become selectors.
+{
+  const legacy = boot({stored:"costs"}), unknown = boot({stored:"__proto__"}); await flush();
+  assert.equal(legacy.byId("tab-costs").hidden,false);
+  assert.equal(legacy.byId("group-requests-btn").getAttribute("aria-pressed"),"true");
+  assert.equal(unknown.byId("tab-stats").hidden,false);
+  assert.equal(unknown.byId("subtabs").hidden,true);
+  assert.equal(unknown.byId("tabs").children.length,5);
+  assert.equal(unknown.byId("subtabs").children.length,19);
+}
+{
+  const data = clone(sample);
+  Object.assign(data.overview,{estimated_cost:0.012345,priced_calls:1,unpriced_calls:68});
+  Object.assign(data.timeline[0],{estimated_cost:null,priced_calls:0});
+  Object.assign(data.timeline[1],{estimated_cost:0.012345,priced_calls:1});
+  data.timeline[1].plugins[0].estimated_cost = 0.012345;
+  data.timeline[1].plugins[0].label = "<img src=x>";
+  data.events.summary = {failed:1,tokens:42500,usage_calls:66,estimated_cost:0.012345,priced_calls:1};
+  data.budget_progress = {day:{limit:0.01,spent:0.012345,status:"exceeded",calls:6,priced_calls:2,ratio:1.2345},month:{limit:0}};
+  data.budget_alerts = ["今日已达预算"]; data.top_tasks = null;
+  const view = boot({get:()=>clone(data)}); await flush();
+  const n=view.byId, count=view.gets.length;
+  assert.equal(n("trend-total").textContent,"$0.012345");assert.match(n("trend-unit").textContent,/68 次未计价/);
+  assert.match(n("source-shares").textContent,/<img src=x>/);
+  const target=n("chart").children[0].children.find(elem=>elem.getAttribute("class")==="chart-bar");
+  assert.match(target.getAttribute("aria-label"),/未计价/);
+  assert.equal(n("budget-banner").hidden,false); assert.equal(n("budget-progress").children[0].children[0].children[1].textContent,"123.5%");
+  assert.equal(n("budget-progress").children[0].children[1].children[0].style.width,"100%");
+  assert.equal(n("top-tasks").hidden,true);assert.equal(n("all-tasks").hidden,true);
+  fire(n("measure"),"click",{target:n("measure").children[1]});
+  assert.equal(n("trend-total").textContent,"259,212"); assert.equal(view.gets.length,count);
+  view.tab("events"); assert.match(n("event-totals").textContent,/42,500 Token/);
+  const link=n("events-body").children[0].children[0].children[0];link.click();
+  assert.equal(n("event-list").hidden,true); assert.ok(n("receipt-data").textContent.includes("$0.000000"));
+  view.intervals[0]();await flush();assert.equal(view.gets.length,count);
+  fire(n("event-receipt"),"keydown",{key:"Escape"}); assert.equal(view.doc.activeElement,link);
+  assert.equal(n("event-list").hidden,false); assert.equal(n("event-receipt").hidden,true);
+  assert.equal(view.posts.length,0);
+}
+console.log("Overview and ledger passed: saved groups, real zeros, partial totals, budget limits, safe text and receipt return.");

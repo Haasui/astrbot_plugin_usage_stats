@@ -14,6 +14,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone, timedelta
 from unittest.mock import patch
+from uuid import uuid4
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
 from astrbot_plugin_usage_stats.event_store import EventStore
@@ -130,10 +131,53 @@ class EventStoreTests(unittest.TestCase):
         data = reopened.dashboard({}, aggregate([call()]), now=NOW, covered_ids=reopened.covered_ids(token))
         self.assertEqual(data["overview"]["calls"], 1)
         self.assertIsNone(data["pricing"]["updated_at"])
+
+    def test_version_three_upgrade_and_restart_keep_proofs_prices_and_anonymous_fields(self):
+        old = call("old", timestamp=DAY + 10)
+        self.store.append(old)
+        token = self.store.prepare_checkpoint()
+        self.store.save_prices([{"model": "m", "input": 1, "output": 2}])
+        self.store.save_catalog([{"model": "other", "source_provider": "sample", "input": 2, "output": 3}],
+                                updated_at=DAY)
+        previous = self.dashboard([old])
+        legacy = sqlite3.connect(":memory:", isolation_level=None)
+        self.store._db.backup(legacy)
+        legacy.execute("ALTER TABLE events DROP COLUMN task_key")
+        legacy.execute("ALTER TABLE events DROP COLUMN task_kind")
+        legacy.execute("PRAGMA user_version=3")
+        with patch("astrbot_plugin_usage_stats.event_store.sqlite3.connect", return_value=legacy):
+            upgraded = EventStore()
+        self.addCleanup(upgraded.close)
+        self.assertEqual(upgraded.dashboard({}, aggregate([old]), NOW), previous)
+        self.assertEqual(upgraded.covered_ids(token), {old.event_id})
+        prior, = upgraded.uncovered("")
+        self.assertIsNone(prior.task_key)
+        self.assertIsNone(prior.task_kind)
+
+        new, retry = call("new"), call("new")
+        new.task_key, new.task_kind = str(uuid4()), "image"
+        retry.task_key, retry.task_kind = str(uuid4()), "text"
+        upgraded.append(new)
+        upgraded.append(retry)
+        connection = sqlite3.connect(":memory:", isolation_level=None)
+        upgraded._db.backup(connection)
+        with patch("astrbot_plugin_usage_stats.event_store.sqlite3.connect", return_value=connection):
+            restarted = EventStore()
+        self.addCleanup(restarted.close)
+        recovered, = restarted.uncovered(token)
+        self.assertEqual((recovered.event_id, recovered.task_key, recovered.task_kind),
+                         (new.event_id, new.task_key, new.task_kind))
+        rows, prices = restarted.insight_rows({}, aggregate([old, recovered]), NOW,
+                                              restarted.covered_ids(token) | {recovered.event_id})
+        self.assertEqual(prices, self.store.price_rows())
+        self.assertEqual([row["task_key"] for row in rows], [new.task_key, None])
+        self.assertEqual(sum(row["calls"] for row in rows), 2)
+        self.assertEqual(restarted.uncovered(restarted.prepare_checkpoint(token)), [])
+
     def test_empty_contract_and_null_samples(self):
         data = self.dashboard()
         self.assertEqual(set(data), {"overview", "timeline", "granularity", "analysis", "events",
-                                     "options", "prices", "pricing", "coverage", "query"})
+                                     "options", "prices", "pricing", "coverage", "query", "top_tasks"})
         self.assertEqual(data["overview"]["calls"], 0)
         self.assertEqual(data["events"]["total_pages"], 0)
         for key in ("tps", "average_latency_ms", "estimated_cost", "cache_hit_rate", "success_rate"):
@@ -454,7 +498,7 @@ class EventStoreTests(unittest.TestCase):
             reopened = EventStore("ignored-in-memory-fixture")
         self.addCleanup(reopened.close)
         self.assertEqual(reopened.dashboard({}, aggregate([call()]), now=NOW)["overview"]["priced_calls"], 1)
-        self.assertEqual(reopened._db.execute("PRAGMA user_version").fetchone()[0], 3)
+        self.assertEqual(reopened._db.execute("PRAGMA user_version").fetchone()[0], 4)
 
     def test_future_schema_rejected_without_overwriting(self):
         connection = sqlite3.connect(":memory:", isolation_level=None)
@@ -479,6 +523,20 @@ class EventStoreTests(unittest.TestCase):
         self.assertEqual(data["overview"]["tokens"], 25)
         self.assertEqual(data["overview"]["input_other"], 20)
         self.assertEqual(data["coverage"]["legacy_calls"], 1)
+
+    def test_pricing_coverage_survives_detail_pruning_and_missing_usage(self):
+        self.store.save_prices([{"model": "m", "input": 1, "output": 2}])
+        rows = [call("known"), call("missing", tokens=Usage()), call("zero", tokens=usage(0, 0, 0))]
+        for retained in range(len(rows) + 1):
+            with self.subTest(retained=retained):
+                data = self.dashboard(rows)
+                for item in (data["overview"], data["pricing"], data["pricing"]["rows"][0]):
+                    self.assertEqual((item["priced_calls"], item["unpriced_calls"]), (2, 1))
+                self.assertEqual(data["overview"]["tokens"], 15)
+                self.assertAlmostEqual(data["overview"]["estimated_cost"], 20 / 1_000_000)
+                self.assertTrue(any("did not report usage" in w for w in data["coverage"]["warnings"]))
+            if retained < len(rows):
+                self.store.append(rows[retained])
 
     def test_partially_reported_legacy_cache_cannot_supply_ratio_denominator(self):
         rows = [call("reported", tokens=usage(10, 5, 3, cache=1)),
