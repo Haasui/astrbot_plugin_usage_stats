@@ -25,12 +25,12 @@ from .task_cost import safe_task_key, safe_task_kind, task_report
 if TYPE_CHECKING:
     from .stats import Call
 
-_TZ = timezone(timedelta(hours=8))
+_UTC_OFFSET = 8 * 3600
+_TZ = timezone(timedelta(seconds=_UTC_OFFSET))
 _VERSION = 4
 _PRICE_FIELDS = ("input", "cache_read", "cache_write", "output")
 _TOKEN_FIELDS = ("input_other", "input_cached", "output", "reasoning", "cache_write")
-_COUNTERS = ("calls", "failed", "canceled", "input_other", "input_cached", "output",
-             "reasoning", "cache_write", "cache_reported", "usage_reported")
+_USAGE_COUNTERS = (*_TOKEN_FIELDS, "cache_reported", "usage_reported")
 _CELL_TOTALS = {"calls": 0, "tokens": None, "estimated_cost": None, "priced_calls": 0}
 _EVENT_FIELDS = ("id", "timestamp", "plugin", "provider", "model", "result",
                  "input_other", "input_cached", "output", "reasoning", "cache_write",
@@ -67,7 +67,8 @@ def _epoch(value, name: str) -> float:
 
 
 def _midnight(epoch: float) -> float:
-    return datetime.fromtimestamp(epoch, _TZ).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    # Fixed UTC+8, like stats.day_key; a subsecond just before midnight stays on the prior day.
+    return float((math.floor(epoch) + _UTC_OFFSET) // 86400 * 86400 - _UTC_OFFSET)
 
 
 def _parse_time(value, name: str) -> float:
@@ -127,7 +128,9 @@ def _query(query: Mapping, now: float):
 
 
 def _matches(row: dict, query: dict) -> bool:
-    return all(not query[key] or row[key] == query[key] for key in ("plugin", "provider", "model"))
+    return ((not query["plugin"] or row["plugin"] == query["plugin"])
+            and (not query["provider"] or row["provider"] == query["provider"])
+            and (not query["model"] or row["model"] == query["model"]))
 
 
 def _sum_known(rows, key: str):
@@ -143,10 +146,15 @@ def _add_totals(cell: dict, row: dict) -> None:
             cell[key] = (cell[key] or 0) + row[key]
 
 
+def _unfiltered_window(query: dict) -> bool:
+    return query["result"] == "all" and not any(
+        query.get(key) for key in ("start", "end", "plugin", "model", "provider")
+    )
+
+
 def _top_tasks(rows: list[dict], query: dict) -> dict | None:
     # Only offer drill-down for windows the task report can reproduce.
-    if (query["days"] not in ("1", "7", "30") or query["result"] != "all"
-            or any(query.get(key) for key in ("start", "end", "plugin", "model", "provider"))):
+    if query["days"] not in ("1", "7", "30") or not _unfiltered_window(query):
         return None
     report = task_report(rows, order="cost")
     fields = ("total", "linked_calls", "unlinked_calls", "legacy_calls", "priced_calls")
@@ -174,11 +182,9 @@ def _cost(row: dict, prices: dict):
     if price is None or not row.get("usage_reported"):
         return None
     total = 0.0
-    price_counts = dict(row)
-    price_counts["input_other"] = max(0, row["input_other"] - (row.get("cache_write") or 0))
-    for token, field in (("input_other", "input"), ("input_cached", "cache_read"),
-                         ("cache_write", "cache_write"), ("output", "output")):
-        count = price_counts.get(token)
+    writes = row.get("cache_write") or 0
+    for count, field in ((max(0, row["input_other"] - writes), "input"), (row["input_cached"], "cache_read"),
+                         (writes, "cache_write"), (row["output"], "output")):
         if count:
             rate = price[field]
             if rate is None:
@@ -281,7 +287,8 @@ class EventStore:
                 self._db.execute("ROLLBACK")
                 raise
 
-    def append(self, call: Call) -> None:
+    @staticmethod
+    def _event_values(call: Call) -> tuple:
         event_id = getattr(call, "event_id", None)
         if not isinstance(event_id, str) or not event_id:
             raise ValueError("call.event_id must be a stable nonempty string")
@@ -298,11 +305,20 @@ class EventStore:
         text = [call.plugin, call.provider_id, call.model]
         if not all(isinstance(value, str) for value in text):
             raise ValueError("plugin, provider and model must be strings")
-        values = [event_id, _epoch(call.timestamp, "timestamp"), *text, result,
-                  *counts, *optional, int(bool(usage.cache_reported)),
-                  int(bool(getattr(usage, "usage_reported", True))), latency, first,
-                  safe_task_key(getattr(call, "task_key", None)), safe_task_kind(getattr(call, "task_kind", None))]
-        self._mutate(lambda: self._db.execute(
+        return (event_id, _epoch(call.timestamp, "timestamp"), *text, result,
+                *counts, *optional, int(bool(usage.cache_reported)),
+                int(bool(getattr(usage, "usage_reported", True))), latency, first,
+                safe_task_key(getattr(call, "task_key", None)), safe_task_kind(getattr(call, "task_kind", None)))
+
+    def append(self, call: Call) -> None:
+        self.append_many([call])
+
+    def append_many(self, calls: list[Call]) -> None:
+        """Validate first, then commit the entire batch or leave it safe to retry."""
+        if not calls:
+            return
+        values = [self._event_values(call) for call in calls]
+        self._mutate(lambda: self._db.executemany(
             "INSERT INTO events (event_id,timestamp,plugin,provider,model,result,input_other,input_cached,output,"
             "reasoning,cache_write,cache_reported,usage_reported,latency_ms,ttft_ms,task_key,task_kind) "
             "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
@@ -356,7 +372,12 @@ class EventStore:
         """Recover committed details absent from the last durable daily snapshot."""
         from .stats import Call, Shape, Usage
         covered = self.covered_ids(token)
-        events, _, _ = self._snapshot()
+        with self._lock:
+            # A clean shutdown needs only an index scan of IDs, not all detail and price columns.
+            if covered and all(row[0] in covered for row in self._db.execute("SELECT event_id FROM events")):
+                return []
+            events = [row for row in self._db.execute("SELECT * FROM events ORDER BY timestamp DESC,event_id DESC")
+                      if row["event_id"] not in covered]
         return [Call(
             plugin=row["plugin"], provider_id=row["provider"], model=row["model"],
             timestamp=row["timestamp"], usage=Usage(
@@ -365,7 +386,7 @@ class EventStore:
             ok=row["result"] == "success", result=row["result"], event_id=row["event_id"],
             ttft_ms=row["ttft_ms"], shape=Shape(ms=row["latency_ms"]) if row["latency_ms"] is not None else None,
             task_key=safe_task_key(row["task_key"]), task_kind=safe_task_kind(row["task_kind"]),
-        ) for row in events if row["event_id"] not in covered]
+        ) for row in events]
 
     def discard(self, event_ids) -> None:
         """Remove a selected unsaved batch without touching retained history or prices."""
@@ -432,22 +453,30 @@ class EventStore:
         self._mutate(operation)
 
     @staticmethod
-    def _pricing(rows: list[dict], prices: list[dict], overview: dict, catalog_info: dict, query: dict) -> dict:
+    def _pricing(rows: list[dict], prices: list[dict], overview: dict, catalog_info: dict, query: dict,
+                 *, used_only: bool = False) -> dict:
         price_map = {(price["provider"], price["model"]): price for price in prices}
         grouped = {}
         for row in rows:
             identity = (row["provider"], row["model"])
-            target = grouped.setdefault(identity, {"provider": identity[0], "model": identity[1],
-                                                   **_CELL_TOTALS, "unpriced_calls": 0})
+            if identity not in grouped:
+                grouped[identity] = {"provider": identity[0], "model": identity[1],
+                                     **_CELL_TOTALS, "unpriced_calls": 0}
+            target = grouped[identity]
             _add_totals(target, row)
             target["unpriced_calls"] += row["calls"] - row["_priced_calls"]
         used_models = {model for _, model in grouped}
+        deferred = False
         for identity, price in price_map.items():
             if query["model"] and identity[1] != query["model"]:
                 continue
             if query["provider"] and identity[0] not in ("", query["provider"]):
                 continue
             if identity in grouped or (identity[0] == "" and identity[1] in used_models):
+                continue
+            # Keep all manual overrides for editing. Only omit unused public catalog entries.
+            if used_only and price["price_source"] == "models.dev":
+                deferred = True
                 continue
             grouped[identity] = {"provider": identity[0], "model": identity[1], "calls": 0, "tokens": 0,
                 "estimated_cost": 0, "priced_calls": 0, "unpriced_calls": 0}
@@ -459,10 +488,15 @@ class EventStore:
             row["price_source"] = price["price_source"] if price is not None else None
             row["source_provider"] = price.get("source_provider") if price is not None else None
         result = sorted(grouped.values(), key=lambda row: (-row["calls"], row["model"], row["provider"]))
-        return {"total_cost": overview["estimated_cost"] if overview["calls"] else 0,
+        pricing = {
+            "total_cost": overview["estimated_cost"] if overview["calls"] else 0,
             "priced_calls": overview["priced_calls"], "unpriced_calls": overview["unpriced_calls"],
             "available_prices": len({price["model"] for price in prices if any(price[key] is not None for key in _PRICE_FIELDS)}),
-            "updated_at": catalog_info["updated_at"], "source": "models.dev", "rows": result}
+            "updated_at": catalog_info["updated_at"], "source": "models.dev", "rows": result,
+        }
+        if deferred:
+            pricing["catalog_deferred"] = True
+        return pricing
 
     def _price_rows(self):
         manual = self._db.execute("SELECT * FROM prices ORDER BY provider,model")
@@ -477,43 +511,59 @@ class EventStore:
         with self._lock:
             return self._price_rows()
 
-    def _snapshot(self):
-        # Read prices and events under a single consistent SQLite snapshot.
+    def _snapshot(self, start: float | None, end: float):
+        # Separate predicates keep both the finite and all-history scans indexable.
+        sql = "SELECT * FROM events WHERE timestamp < ?"
+        params = [end]
+        if start is not None:
+            sql += " AND timestamp >= ?"
+            params.append(start)
+        sql += " ORDER BY timestamp DESC,event_id DESC"
         with self._lock:
             self._db.execute("BEGIN")
             try:
-                events = [dict(row) for row in self._db.execute("SELECT * FROM events ORDER BY timestamp DESC,event_id DESC")]
+                detail_start = self._db.execute("SELECT MIN(timestamp) FROM events").fetchone()[0]
+                cursor = self._db.execute(sql, params)
+                cursor.row_factory = None
+                columns = tuple(field[0] for field in cursor.description)
+                events = [dict(zip(columns, row)) for row in cursor]
                 prices = self._price_rows()
                 state = self._db.execute("SELECT source,updated_at FROM catalog_state WHERE id=1").fetchone()
                 self._db.execute("COMMIT")
             except BaseException:
                 self._db.execute("ROLLBACK")
                 raise
-        return events, prices, {"source": "models.dev", "updated_at": state["updated_at"] if state else None}
+        catalog = {"source": "models.dev", "updated_at": state["updated_at"] if state else None}
+        return events, prices, catalog, detail_start
 
     @staticmethod
-    def _merge(events: list[dict], aggregates: dict, warnings: set[str], covered_ids=None):
+    def _merge(events: list[dict], aggregates: dict, warnings: set[str], covered_ids, start, end):
         contributions = defaultdict(lambda: defaultdict(int))
         for row in events:
             if covered_ids is not None and row["event_id"] not in covered_ids:
                 continue
-            day = datetime.fromtimestamp(row["timestamp"], _TZ).date().isoformat()
+            day = _midnight(row["timestamp"])
             cell = contributions[(row["plugin"], day, row["provider"], row["model"])]
             cell["calls"] += 1
             cell["failed"] += row["result"] == "failed"
             cell["canceled"] += row["result"] == "canceled"
-            for name in _COUNTERS[3:]:
-                cell[name] += row.get(name) or 0
+            for name in _USAGE_COUNTERS:
+                cell[name] += row[name] or 0
         legacy, visited = [], set()
+        midnights = {}
         for plugin, days in aggregates.items():
             for day, models in days.items():
-                try:
-                    date = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=_TZ)
-                except (TypeError, ValueError) as exc:
-                    raise ValueError("invalid aggregate day") from exc
+                if day not in midnights:
+                    try:
+                        midnights[day] = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=_TZ).timestamp()
+                    except (TypeError, ValueError) as exc:
+                        raise ValueError("invalid aggregate day") from exc
+                stamp = midnights[day]
+                if (start is not None and stamp < start) or stamp >= end:
+                    continue
                 for model_key, bucket in models.items():
                     provider, sep, model = model_key.partition("|")
-                    key = (plugin, day, provider, model if sep else "")
+                    key = (plugin, stamp, provider, model if sep else "")
                     visited.add(key)
                     detail = contributions[key]
                     usage = bucket.usage  # Actual Bucket objects, never raw JSON.
@@ -539,7 +589,7 @@ class EventStore:
                         else:
                             continue
                     residual.update(plugin=plugin, provider=key[2], model=key[3],
-                                    timestamp=date.timestamp(), legacy=True)
+                                    timestamp=stamp, legacy=True)
                     residual["success"] = max(0, residual["calls"] - residual["failed"] - residual["canceled"])
                     legacy.append(residual)
         if any(key not in visited for key in contributions):
@@ -548,7 +598,7 @@ class EventStore:
 
     @staticmethod
     def _prepare(row: dict, price_map: dict, mode: str) -> dict:
-        row = dict(row)
+        # Both detail and residual dictionaries belong to this selection alone.
         # Old JSON has no usage_reported counter. Positive retained counters are
         # still known history; do not hide them when details are pruned/restarted.
         if row.get("legacy") and not row["usage_reported"] and any(row[key] for key in ("input_other", "input_cached", "output")):
@@ -578,9 +628,15 @@ class EventStore:
     def _select(self, query: Mapping, aggregates: dict, now: float | None, covered_ids=None):
         now = _epoch(time.time() if now is None else now, "now")
         normalized, start, end, explicit_start, explicit_end = _query(query, now)
-        events, prices, catalog_info = self._snapshot()
+        # Reconcile complete local days before applying exact, half-open filters.
+        # Otherwise a detail just outside the requested hours becomes a false legacy call.
+        lower = _midnight(start) if start is not None else None
+        upper = _midnight(end)
+        if upper < end:
+            upper += 86400
+        events, prices, catalog_info, detail_start = self._snapshot(lower, upper)
         warnings: set[str] = set()
-        legacy = self._merge(events, aggregates, warnings, covered_ids)
+        legacy = self._merge(events, aggregates, warnings, covered_ids, lower, upper)
         price_map = {(row["provider"], row["model"]): row for row in prices}
         options = {name + "s": set() for name in ("plugin", "model", "provider")}
         selected, details, excluded = [], [], 0
@@ -595,8 +651,6 @@ class EventStore:
                 details.append(row)
         for raw in legacy:
             day_start, day_end = raw["timestamp"], raw["timestamp"] + 86400
-            if (start is not None and day_end <= start) or day_start >= end:
-                continue
             for name in ("plugin", "model", "provider"):
                 options[name + "s"].add(raw[name])
             if not _matches(raw, normalized):
@@ -620,7 +674,7 @@ class EventStore:
             warnings.add("Some calls did not report cache usage; cache ratios use reported samples only.")
         return normalized, start, end, selected, details, prices, options, {
             "legacy_calls": legacy_calls, "detail_calls": len(details), "excluded_legacy_calls": excluded,
-            "detail_start": min((row["timestamp"] for row in events), default=None), "warnings": warnings}, catalog_info
+            "detail_start": detail_start, "warnings": warnings}, catalog_info
 
     def insight_rows(self, query: Mapping, aggregates: dict, now: float | None = None, covered_ids=None):
         """Return all selected rows and effective prices from one snapshot, before paging."""
@@ -636,7 +690,9 @@ class EventStore:
                 "tokens": _sum_known(rows, "tokens"), "excluded": coverage["excluded_legacy_calls"],
                 "incomplete": any(row["usage_reported"] < row["calls"] for row in rows)}
 
-    def dashboard(self, query: Mapping, aggregates: dict, now: float | None = None, covered_ids=None) -> dict:
+    def dashboard(self, query: Mapping, aggregates: dict, now: float | None = None, covered_ids=None,
+                  budget_rules=None) -> dict:
+        used_only = isinstance(query, Mapping) and query.get("price_scope") == "used"
         query, start, end, rows, details, prices, options, coverage, catalog_info = self._select(query, aggregates, now, covered_ids)
         counts = {key: sum(row[key] for row in rows) for key in ("calls", "success", "failed", "canceled")}
         overview = {**counts, **{key: _sum_known(rows, key) for key in ("tokens", *_TOKEN_FIELDS)}}
@@ -668,7 +724,9 @@ class EventStore:
             cells = {}
             for row in rows:
                 key = row[name]
-                cell = cells.setdefault(key, {"key": key, "label": key, **_CELL_TOTALS, "failed": 0})
+                if key not in cells:
+                    cells[key] = {"key": key, "label": key, **_CELL_TOTALS, "failed": 0}
+                cell = cells[key]
                 _add_totals(cell, row)
                 cell["failed"] += row["failed"]
             analysis[name + "s"] = sorted(cells.values(), key=lambda cell: (-(cell["tokens"] or 0), cell["key"]))
@@ -683,13 +741,26 @@ class EventStore:
         total, offset = len(details), (query["page"] - 1) * query["page_size"]
         items = [{key: row[key] for key in _EVENT_FIELDS} for row in details[offset:offset + query["page_size"]]]
         coverage["warnings"] = sorted(coverage["warnings"])
-        return {"overview": overview, "timeline": timeline, "granularity": granularity,
-                "top_tasks": _top_tasks(rows, query),
-                "analysis": analysis, "events": {"items": items, "summary": summary, "page": query["page"],
-                "page_size": query["page_size"], "total": total, "total_pages": math.ceil(total / query["page_size"])},
-                "options": {key: sorted(values) for key, values in options.items()},
-                "prices": [{key: row[key] for key in ("model", "provider", *_PRICE_FIELDS)} for row in prices if row["price_source"] == "manual"],
-                "pricing": self._pricing(rows, prices, overview, catalog_info, query), "coverage": coverage, "query": query}
+        payload = {"overview": overview, "timeline": timeline, "granularity": granularity,
+                   "top_tasks": _top_tasks(rows, query),
+                   "analysis": analysis, "events": {"items": items, "summary": summary, "page": query["page"],
+                   "page_size": query["page_size"], "total": total, "total_pages": math.ceil(total / query["page_size"])},
+                   "options": {key: sorted(values) for key, values in options.items()},
+                   "prices": [{key: row[key] for key in ("model", "provider", *_PRICE_FIELDS)} for row in prices if row["price_source"] == "manual"],
+                   "pricing": self._pricing(rows, prices, overview, catalog_info, query, used_only=used_only),
+                   "coverage": coverage, "query": query}
+        if budget_rules and _unfiltered_window(query):
+            try:
+                from .cost_report import budget_summary
+
+                month = datetime.fromtimestamp(end, _TZ).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+                month_start = month.timestamp()
+                if start is None or start <= month_start:
+                    current = [row for row in rows if row["timestamp"] >= month_start]
+                    payload["budget_report"] = budget_summary(current, end, budget_rules)
+            except Exception:  # Fall back to the isolated budget read, never fail the dashboard.
+                pass
+        return payload
 
     @staticmethod
     def _timeline(rows: list[dict], start: float | None, end: float, warnings: set[str]):
@@ -702,7 +773,7 @@ class EventStore:
             granularity, step = "hour", 3600
         else:
             granularity, step = "30m", 1800
-        lower = math.floor((start + 28800) / step) * step - 28800
+        lower = math.floor((start + _UTC_OFFSET) / step) * step - _UTC_OFFSET
         points = max(0, math.ceil((end - lower) / step))
         if points > 366:
             factor = math.ceil(points / 366)
@@ -719,10 +790,12 @@ class EventStore:
                 continue
             cell = bins[stamp]
             _add_totals(cell, row)
-            for name in ("model", "plugin"):
+            for name, group in (("model", "models"), ("plugin", "plugins")):
                 key = row[name]
-                child = cell[name + "s"].setdefault(key, {"key": key, "label": key, **_CELL_TOTALS})
-                _add_totals(child, row)
+                children = cell[group]
+                if key not in children:
+                    children[key] = {"key": key, "label": key, **_CELL_TOTALS}
+                _add_totals(children[key], row)
         for cell in bins.values():
             if not cell["models"]:  # Only empty intervals are zero-filled; unknown samples stay null.
                 cell["tokens"] = cell["estimated_cost"] = 0

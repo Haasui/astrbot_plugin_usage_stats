@@ -92,6 +92,13 @@ class CostAPITests(unittest.IsolatedAsyncioTestCase):
         self.record()
         result = (await self.get("tasks"))["data"]["report"]
         self.assertEqual((result["total"], result["linked_calls"], result["unlinked_calls"]), (2, 3, 1))
+        self.assertIsNone(result["detail"])
+        with patch.object(self.db, "_snapshot", wraps=self.db._snapshot) as snapshot:
+            first = (await self.get("tasks", select_first="1"))["data"]["report"]
+        snapshot.assert_called_once()
+        self.assertEqual(first["items"], result["items"])
+        self.assertEqual(first["detail"]["task_key"], result["items"][0]["task_key"])
+        self.assertNotIn("do-not-expose", json.dumps(first))
         key = result["items"][-1]["task_key"]
         detail = (await self.get("tasks", task_key=key))["data"]["report"]["detail"]
         self.assertEqual([r["provider"] for r in detail["items"]], ["a", "b"])

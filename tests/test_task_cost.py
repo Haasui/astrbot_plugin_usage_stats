@@ -163,6 +163,11 @@ class TaskReportTests(unittest.TestCase):
         self.assertEqual([t["task_key"] for t in last["items"]], keys[-2:])
         self.assertEqual(task_report(rows, page=3)["items"], [])
         self.assertIsNone(task_report(rows, task_key=str(uuid4()))["detail"])
+        self.assertEqual(task_report(rows, order="cost", select_first=True)["detail"], detail)
+        second = task_report(rows, page=2, order="cost", select_first=True)
+        self.assertEqual(second["detail"]["task_key"], keys[10])
+        self.assertIsNone(task_report(rows, page=3, select_first=True)["detail"])
+        self.assertEqual(task_report(rows, task_key=keys[0], select_first=True), recent)
 
     def test_pruning_never_attributes_daily_residuals_to_a_partially_retained_task(self):
         key = str(uuid4())

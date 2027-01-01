@@ -7,7 +7,7 @@
     group: "plugin", page: 1, page_size: 50, speed_mode: "total", tab: "stats", data: null,
     analysisGroup: "plugins", sort: { key: "tokens", dir: "desc" }, hiddenSeries: new Set() };
   if (window.matchMedia("(max-width: 520px)").matches) state.page_size = 20;
-  var loadSeq = 0, exportSeq = 0, pricesDirty = false, priceSaving = false, priceVersion = 0;
+  var loadSeq = 0, pendingLoad = 0, exportSeq = 0, pricesDirty = false, priceSaving = false, priceVersion = 0;
   var displayedQuery = null, feedbackText = "", feedbackKind = "";
   var TAB_KEY = "astrbot_usage_stats_tab", RANGE_KEY = "astrbot_usage_stats_days", GROUP_KEY = "astrbot_usage_stats_group";
   function $(id) { return document.getElementById(id); }
@@ -749,8 +749,22 @@
     $("price-remove").disabled = !manual; $("price-editor").hidden = false;
     $("price-status").textContent = ""; $("price-edit-status").textContent = ""; updatePriceScope(); $("price-edit-model").focus();
   }
+  function catalogDeferred() {
+    return $("price-view").value === "all" && state.data && state.data.pricing && state.data.pricing.catalog_deferred;
+  }
+  function changePriceView() {
+    priceModeReady = true; pricePage = 1; renderPriceRows();
+    if (catalogDeferred() && !pendingLoad) load();
+  }
   function renderPriceRows() {
     var view = priceView || { rows: [] }, mode = $("price-view").value === "all" ? "all" : "used";
+    if (catalogDeferred()) {
+      var waiting = el("tr"), message = el("td", "empty", "完整目录尚未载入。若读取失败，请点击刷新统计。");
+      message.setAttribute("colspan", "9"); waiting.appendChild(message);
+      $("prices-body").textContent = ""; $("prices-body").appendChild(waiting);
+      $("price-match").textContent = ""; $("price-pager").hidden = true;
+      return;
+    }
     var rows = mode === "used" ? view.rows.filter(function (row) { return row.calls > 0; }) : view.rows;
     var page = H.pricePage(rows, priceSearch, pricePage, 50), focusedKey = null;
     priceButtons.forEach(function (button, key) { if (document.activeElement === button) focusedKey = key; });
@@ -777,7 +791,7 @@
     if (!page.rows.length) {
       var empty = el("tr"), cell = el("td", "empty", priceSearch ? "没有匹配的模型或提供方。" : mode === "used" ? "当前范围没有已用模型。" : "当前筛选下没有模型价格。可更新目录或手动添加。"); cell.setAttribute("colspan", "9");
       if (priceSearch) { var clear = el("button", "empty-action", "清空搜索"); clear.type = "button"; clear.addEventListener("click", function () { priceSearch = ""; $("price-search").value = ""; pricePage = 1; renderPriceRows(); $("price-search").focus(); }); cell.appendChild(clear); }
-      else if (mode === "used") { var all = el("button", "empty-action", "查看全部目录"); all.type = "button"; all.addEventListener("click", function () { $("price-view").value = "all"; pricePage = 1; renderPriceRows(); }); cell.appendChild(all); }
+      else if (mode === "used") { var all = el("button", "empty-action", "查看全部目录"); all.type = "button"; all.addEventListener("click", function () { $("price-view").value = "all"; changePriceView(); }); cell.appendChild(all); }
       empty.appendChild(cell); body.appendChild(empty);
     }
     $("price-page-note").textContent = page.start + "-" + page.end + " / " + page.total + " 项";
@@ -858,14 +872,29 @@
     $("export-events").disabled = !displayedQuery || !((state.data || {}).events || {}).items || !state.data.events.items.length;
   }
   function load(options) {
-    var seq = ++loadSeq, params, automatic = options && options.automatic === true;
+    var automatic = options && options.automatic === true;
+    if (automatic && pendingLoad) return Promise.resolve();
+    var seq = ++loadSeq, params, started = Date.now(), requested = null;
+    var fullCatalog = state.tab === "prices" && (!priceModeReady || $("price-view").value === "all");
     try { params = H.query(state); } catch (error) { $("filter-note").textContent = error.message; $("filter-note").className = "filter-error"; $("dashboard").setAttribute("aria-busy", "false"); return Promise.resolve(); }
     setStatus("加载中…", "loading"); $("dashboard").setAttribute("aria-busy", "true");
     if (state.data && !sameQuery(displayedQuery, params)) { feedback("正在读取所选数据，暂时显示：" + rangeText(displayedQuery) + "。", "info"); $("export-events").disabled = true; }
     if (!api) { failedLoad(new Error("桥接未加载，请从 AstrBot 插件页面打开。")); $("dashboard").setAttribute("aria-busy", "false"); return Promise.resolve(); }
+    pendingLoad = seq;
+    var noticeableWait = false;
+    function showWait() {
+      if (pendingLoad !== seq || seq !== loadSeq) return;
+      noticeableWait = true;
+      feedback(requested === null ? "正在等待 AstrBot 页面连接。若一直没有响应，请重新打开插件页面。"
+        : "已发出统计请求，正在等待数据返回。", "info");
+    }
+    var slow = !state.data && setTimeout(showWait, 2500);
     return api.ready().then(function (ctx) {
+      if (seq !== loadSeq) return;
       if (ctx && typeof ctx.isDark === "boolean") { hostDark = ctx.isDark; applyTheme(); }
-      return fetchStats(params, 2, seq);
+      requested = Date.now();
+      if (noticeableWait) showWait();
+      return fetchStats(fullCatalog ? params : Object.assign({price_scope: "used"}, params), 2, seq);
     }).then(function (data) {
       if (seq !== loadSeq) return;
       if (!data || !data.overview) throw new Error("统计响应缺少 dashboard overview，请更新后端。");
@@ -874,12 +903,21 @@
         setStatus(previous.plugin_enabled === false ? "采集未启用" : previous.patched_count === 0 ? "等待采集就绪" : previous.plugin_enabled === true ? "采集中" : "已更新", previousPaused ? "paused" : "");
         return;
       }
+      var received = Date.now();
       render(data, params); feedback("", "");
       var collection = data.collection || {}, paused = collection.plugin_enabled === false || collection.patched_count === 0;
       setStatus(collection.plugin_enabled === false ? "采集未启用" : collection.patched_count === 0 ? "等待采集就绪" : collection.plugin_enabled === true ? "采集中" : "已更新", paused ? "paused" : "");
-      var updated = new Date().toLocaleTimeString(); $("status").setAttribute("title", "数据读取时间 · " + updated); $("data-asof").textContent = "更新于 " + updated;
+      var updated = new Date().toLocaleTimeString();
+      $("status").setAttribute("title", "数据读取时间 · " + updated + " · 连接 " + (requested - started) + " ms · 统计和传输 " + (received - requested) + " ms · 渲染 " + (Date.now() - received) + " ms");
+      $("data-asof").textContent = "更新于 " + updated;
+      // A visitor may open the complete catalog while the compact response is in flight.
+      if (!fullCatalog && state.tab === "prices" && catalogDeferred()) return load();
     }).catch(function (error) { if (seq === loadSeq) failedLoad(error); })
-      .then(function () { if (seq === loadSeq) $("dashboard").setAttribute("aria-busy", "false"); });
+      .then(function () {
+        if (slow) clearTimeout(slow);
+        if (pendingLoad === seq) pendingLoad = 0;
+        if (seq === loadSeq) $("dashboard").setAttribute("aria-busy", "false");
+      });
   }
   function changed() {
     closeReceipt(false);
@@ -1000,7 +1038,7 @@
   $("reset-confirm").addEventListener("click", function () {
     if (!resetArmed || !resetReady || resetting) return;
     if (!api || !api.apiPost) { disarmReset(); $("reset-status").textContent = "桥接不支持写入，无法重置。"; resetBtn.focus(); return; }
-    resetting = true; disarmReset(); ++loadSeq; ++exportSeq; ++logGeneration;
+    resetting = true; disarmReset(); ++loadSeq; pendingLoad = 0; ++exportSeq; ++logGeneration;
     $("export-events").disabled = true; $("export-status").textContent = "";
     clearLog();
     $("log-status").textContent = "日志视图已清空，文件仍保留。刷新可重新读取。";
@@ -1241,11 +1279,41 @@
     if (!this.hasAttribute("aria-disabled")) loadReconciliation();
   });
 
+  // Load only local assets declared in the two static templates. A failed file can be retried.
+  var assets = new Map(), panelSeq = 0;
+  function loadAsset(source) {
+    if (!assets.has(source)) {
+      var ready = new Promise(function (resolve, reject) {
+        var node = document.importNode(source, true);
+        if (node.tagName === "SCRIPT") node.async = false;
+        node.onload = resolve;
+        node.onerror = function () { node.remove(); assets.delete(source); reject(new Error("资源加载失败")); };
+        document.head.appendChild(node);
+      });
+      assets.set(source, ready);
+    }
+    return assets.get(source);
+  }
+  async function preparePanel(tab, status) {
+    var seq = ++panelSeq;
+    status.hidden = false; status.textContent = "正在加载页面…";
+    try {
+      await Promise.all(Array.from($(tab + "-assets").content.children, loadAsset));
+      if (seq !== panelSeq || state.tab !== tab) return false;
+      status.textContent = "";
+      return true;
+    } catch (_) {
+      if (seq === panelSeq) status.textContent = "页面资源加载失败，请重新打开该页。";
+      return false;
+    }
+  }
+
   var opsSeq = 0, opsSnapshot = null, opsMounted = false;
   function currentOps() { return opsSnapshot; }
   async function loadOperations(reuse) {
     var route = state.route, days = Number($("ops-days").value) || 7;
     var status = $("ops-status"), host = $("ops-root");
+    if (!opsMounted && !(await preparePanel("operations", status))) return;
     status.hidden = route === "reconcile" || route === "archive";
     if (route === "reconcile") return loadReconciliation();
     try {
@@ -1275,7 +1343,8 @@
   }
   $("ops-days").addEventListener("change", loadOperations);
   var costs;
-  function showCosts(view, options) {
+  async function showCosts(view, options) {
+    if (!costs && !(await preparePanel("costs", $("cost-status")))) return;
     if (!window.UsageCosts || !api) { $("cost-status").textContent = "成本诊断未加载，请刷新插件页面。"; return; }
     if (!costs) costs = window.UsageCosts.create({
       get: function (query) { return api.ready().then(function () { return api.apiGet("insights", query); }); },
@@ -1345,6 +1414,7 @@
     $("refresh").setAttribute("title", refreshLabel);
     feedback(feedbackText, feedbackKind);
     if (state.tab !== "manage") disarmReset();
+    if (state.tab === "prices" && catalogDeferred() && !pendingLoad) load();
     if (state.tab === "log" && !logLines.length) loadLog();
   }
   function useNav(id) {
@@ -1374,7 +1444,7 @@
   $("events-enable-details").addEventListener("click", goToDetailsSettings);
   $("performance-enable-details").addEventListener("click", goToDetailsSettings);
   $("coverage-open").addEventListener("click", function () { showTab("manage"); $("coverage-summary").focus(); });
-  $("price-view").addEventListener("change", function () { priceModeReady = true; pricePage = 1; renderPriceRows(); });
+  $("price-view").addEventListener("change", changePriceView);
   $("log-wrap").addEventListener("change", function () { $("log-body").classList.toggle("is-wrapped", $("log-wrap").checked); });
   $("page-size").value = String(state.page_size);
   if (typeof window.ResizeObserver === "function") {
