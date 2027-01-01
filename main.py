@@ -48,7 +48,7 @@ from .stats import (
 )
 
 PLUGIN_NAME = "astrbot_plugin_usage_stats"
-VERSION = "1.3.3"
+VERSION = "1.3.2"
 
 STACK_DEPTH_CAP = 40
 _EVENT_BATCH_SIZE = 256
