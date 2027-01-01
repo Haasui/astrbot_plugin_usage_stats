@@ -100,15 +100,15 @@ const tasks = [complete,zero,task(3,[{...base,tokens:null,estimated_cost:null,re
   task(12,[{...base,plugin:"s0",estimated_cost:0},{...base,plugin:"s1"}])];
 const queries=[]; let returned=0;
 const response=(view,report) => ({view,scope:payload.scope,coverage:payload.coverage,report});
-const report = ({page,order,task_key}) => response("tasks", {page,order,total_pages:2,total:tasks.length,
+const report = ({page,order,task_key,select_first}) => response("tasks", {page,order,total_pages:2,total:tasks.length,
   linked_calls:119,unlinked_calls:2,legacy_calls:5,items:tasks.slice((page-1)*10,page*10).map(({items,...s})=>s),
-  detail:tasks.find(t=>t.task_key===task_key) || null});
+  detail:tasks.find(t=>t.task_key===task_key) || (select_first === "1" ? tasks[(page-1)*10] : null)});
 io.get=async query=>{queries.push({...query}); return report(query);};
 io.overview=()=>returned++;
 io.colorIndex=plugin=>plugin==="<b>图片</b>" ? 0 : plugin.startsWith("s") ? 3 : undefined;
 host.clientWidth=1060;
 await panel.show("tasks");
-assert.equal(queries.length,2);assert.equal(queries[1].task_key,key(1));
+assert.equal(queries.length,1);assert.equal(queries[0].select_first,"1");
 assert.equal(q(".cost-task-list").children.length,10);assert.equal(current().dataset.task,key(1));
 assert.equal(q(".cost-amount").children[0].textContent,"$0.010000");
 assert.match(q(".cost-amount").textContent,/1,000 Token · 用量上报 3 \/ 3/);
@@ -137,11 +137,18 @@ for (const [id,pattern] of [[3,/未计价.*未上报用量.*失败 · 未上报/
   assert.match(receipt,pattern);assert.equal(all(".cost-track").length,0);
   if (id===3) assert.doesNotMatch(receipt,/\$0|\b0 Token/);
 }
+const beforePage=queries.length;
 await click("下一页");
+assert.equal(queries.length,beforePage+1);assert.equal(queries.at(-1).select_first,"1");
 assert.equal(current().dataset.task,key(11));assert.equal(q(".cost-track").children.length,6);
 assert.equal(new Set(q(".cost-track").children.map(c=>c.dataset.series)).size,6);
 assert.match(q(".cost-legend").textContent,/其余 3 个来源/);
+// Older servers ignore the query flag; request the receipt by key only on fallback.
+io.get=async query=>{queries.push({...query});return report({...query,select_first:undefined});};
 await click("上一页");assert.equal(current().dataset.task,key(1));
+assert.equal(queries.length,beforePage+3);assert.equal(queries.at(-1).task_key,key(1));
+assert.ok(!("select_first" in queries.at(-1)));
+io.get=async query=>{queries.push({...query}); return report(query);};
 
 // Enter from the global overview or from a small screen list. Going back
 // must not fetch a new page, lose focus, or scroll to a different task.
@@ -154,6 +161,7 @@ await click("返回总览");assert.equal(returned,1);
 const before=queries.length;
 await panel.show("tasks",{days:30});
 assert.equal(queries.length,before+1);assert.equal(queries.at(-1).days,"30");
+assert.ok(!("select_first" in queries.at(-1)));
 assert.equal(q(".cost-tasks").dataset.detail,"false");assert.ok(!q(".cost-overview-back"));
 await change(q("select"),"recent");assert.equal(ctx.document.activeElement,q("select"));
 await click("下一页");ctx.window.scrollY=304;

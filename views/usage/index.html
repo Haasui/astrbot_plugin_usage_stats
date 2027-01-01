@@ -4,9 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>用量统计</title>
-  <link rel="stylesheet" href="./style.css?v=1.3.1" />
-  <link rel="stylesheet" href="./operations.css?v=1.3.1" />
-  <link rel="stylesheet" href="./costs.css?v=1.3.1" />
+  <link rel="stylesheet" href="./style.css?v=1.3.3" />
 </head>
 <body>
   <p id="summary" class="sr-only">当前统计范围</p>
@@ -292,14 +290,21 @@
       </section>
     </section>
   </main>
+  <!-- Inert until the relevant tab is opened. The overview needs neither module. -->
+  <template id="operations-assets">
+    <link rel="stylesheet" href="./operations.css?v=1.3.3" />
+    <script src="./scenarios.js?v=1.3.3"></script>
+    <script src="./operations.js?v=1.3.3"></script>
+    <script src="./archive.js?v=1.3.3"></script>
+    <script src="./changebook.js?v=1.3.3"></script>
+    <script src="./diagnostics.js?v=1.3.3"></script>
+  </template>
+  <template id="costs-assets">
+    <link rel="stylesheet" href="./costs.css?v=1.3.3" />
+    <script src="./costs.js?v=1.3.3"></script>
+  </template>
   <script src="/api/plugin/page/bridge-sdk.js"></script>
-  <script src="./dashboard.js?v=1.3.1"></script>
-  <script src="./scenarios.js?v=1.3.1"></script>
-  <script src="./operations.js?v=1.3.1"></script>
-  <script src="./archive.js?v=1.3.1"></script>
-  <script src="./changebook.js?v=1.3.1"></script>
-  <script src="./diagnostics.js?v=1.3.1"></script>
-  <script src="./costs.js?v=1.3.1"></script>
-  <script src="./app.js?v=1.3.1"></script>
+  <script src="./dashboard.js?v=1.3.3"></script>
+  <script src="./app.js?v=1.3.3"></script>
 </body>
 </html>

@@ -103,7 +103,7 @@ class OverviewTests(unittest.IsolatedAsyncioTestCase):
         query = {"days": "1", "page": "2", "page_size": "1", "plugin": "", "group": "plugin"}
         with patch.object(self.store, "_snapshot", wraps=self.store._snapshot) as snapshot:
             day = self.store.dashboard(query, daily, NOW)["top_tasks"]
-        snapshot.assert_called_once_with()
+        snapshot.assert_called_once_with(DAY, DAY + 86400)
         self.assertEqual((day["total"], day["linked_calls"], day["priced_calls"], day["unlinked_calls"]),
                          (4, 5, 4, 1))
         self.assertEqual([(t["task_key"], t["estimated_cost"]) for t in day["items"]],
@@ -122,6 +122,42 @@ class OverviewTests(unittest.IsolatedAsyncioTestCase):
                       {"end": datetime.fromtimestamp(NOW, TZ).isoformat()}):
             with self.subTest(query=query):
                 self.assertIsNone(self.store.dashboard(query, {}, NOW)["top_tasks"])
+
+    async def test_only_unfiltered_month_to_date_reuses_the_dashboard_snapshot(self):
+        modules = host_modules()
+        request = modules["astrbot.api.web"].request = SimpleNamespace(username="admin", query={})
+        self.enterContext(patch.dict(sys.modules, modules))
+        main = importlib.import_module("astrbot_plugin_usage_stats.main")
+        self.enterContext(patch.object(main, "time", SimpleNamespace(time=lambda: NOW)))
+        plugin = main.UsageStatsPlugin(SimpleNamespace(), {"daily_budget_usd": 1, "monthly_budget_usd": 5})
+        plugin._events = self.store
+        # Include last month, earlier this month, today and a daily-only residual.
+        calls = [sample(at=DAY - 5 * 86400), sample(at=DAY - 10), sample(), sample(units=2)]
+        self.store.append_many(calls[:3])
+        plugin._calls = calls
+        expected = (await plugin._read_costs({"view": "budget"}))["report"]
+        self.assertEqual(expected["month"]["spent"], 4)
+        for params, reads in [({"days": "7"}, 1), ({"days": "0", "page": 2}, 1),
+                              ({"days": "1"}, 2), ({"model": "other"}, 2), ({"result": "failed"}, 2),
+                              ({"end": datetime.fromtimestamp(NOW, TZ).isoformat()}, 2)]:
+            request.query = {"view": "dashboard", **params}
+            with self.subTest(params=params), patch.object(self.store, "_snapshot", wraps=self.store._snapshot) as snap:
+                data = (await plugin.api_stats())["data"]
+                self.assertEqual(snap.call_count, reads)
+                self.assertEqual(data["budget_progress"], {key: expected[key] for key in ("day", "month", "rules")})
+                self.assertEqual(data["budget_alerts"], [item["text"] for item in expected["alerts"]])
+                self.assertNotIn("budget_report", data)
+        request.query = {"view": "dashboard"}
+        with patch("astrbot_plugin_usage_stats.cost_report.budget_summary", side_effect=RuntimeError("injected")):
+            failed = (await plugin.api_stats())["data"]
+        self.assertIsNone(failed["budget_progress"])
+        self.assertEqual(failed["overview"]["calls"], 4)
+        self.assertEqual(failed["budget_alerts"], ["无法核算预算，请检查预算设置与统计存储。"])
+        plugin.config["daily_budget_usd"] = -1
+        invalid = (await plugin.api_stats())["data"]
+        self.assertIsNone(invalid["budget_progress"])
+        self.assertTrue(invalid["budget_alerts"])
+        self.assertEqual(invalid["overview"]["calls"], 4)
 
     async def test_budget_progress_reuses_global_alert_report_and_fails_independently(self):
         modules = host_modules()

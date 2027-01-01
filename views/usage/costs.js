@@ -458,16 +458,22 @@
           status.textContent = data.synthetic ? "合成示例，未连接供应商。" : provider ? (data.ok ? "查询成功。" : "未取得新读数。") : "仅显示本次加载以来的缓存，未访问供应商。";
         } else {
           const query = {view:requested,days:days.value};
-          if (requested === "tasks") { Object.assign(query,{order,page}); if (taskKey) query.task_key=taskKey; }
+          if (requested === "tasks") {
+            Object.assign(query,{order,page});
+            if (taskKey) query.task_key=taskKey;
+            else if (!narrow()) query.select_first="1";
+          }
           if (requested === "routes" && group) Object.assign(query,{plugin:group.plugin,kind:group.kind});
           let data = await io.get(query);
           if (seq !== current) return;
-          // The list endpoint only returns a receipt when given an anonymous key.
-          // On phones defer the second read until the user actually opens a task.
-          if (requested === "tasks" && !taskKey && !narrow() && data.report?.items[0]?.task_key) {
+          if (query.select_first && data.report?.items[0]?.task_key) {
             taskKey = data.report.items[0].task_key;
-            data = await io.get({...query, task_key:taskKey});
-            if (seq !== current) return;
+            // Older backends ignore select_first and require a separate receipt request.
+            if (data.report.detail?.task_key !== taskKey) {
+              delete query.select_first;
+              data = await io.get({...query, task_key:taskKey});
+              if (seq !== current) return;
+            }
           }
           if (priorList) host.textContent = "";
           if (data.view !== requested || !data.report) throw Error();

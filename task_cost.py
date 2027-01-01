@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 import threading
 import weakref
+from heapq import nsmallest
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
@@ -96,7 +97,7 @@ def _add_call(task, row):
             task[field] = (task[field] or 0) + row[field]
 
 
-def task_report(rows, *, page=1, order="recent", task_key=None) -> dict:
+def task_report(rows: list[dict], *, page=1, order="recent", task_key=None, select_first=False) -> dict:
     """Summarize linked details in the selected window, not whole conversations.
 
     Unlinked details and daily residuals are disjoint. Neither contributes to
@@ -111,7 +112,7 @@ def task_report(rows, *, page=1, order="recent", task_key=None) -> dict:
     if task_key is not None and not safe_task_key(task_key):
         raise ValueError("invalid task key")
 
-    tasks, selected = {}, []
+    tasks = {}
     linked = unlinked = legacy = priced = 0
     for row in rows:
         if row.get("legacy"):
@@ -130,24 +131,29 @@ def task_report(rows, *, page=1, order="recent", task_key=None) -> dict:
         _add_call(tasks[key], row)
         linked += 1
         priced += row["_priced_calls"]
-        if key == task_key:
-            selected.append(row)
 
     def rank(task):
         recent = (-task["last_at"], task["task_key"])
         cost = task["estimated_cost"]
         return recent if order == "recent" else (cost is None, -(cost or 0), *recent)
 
-    ordered = sorted(tasks.values(), key=rank)
     offset = (page - 1) * _PAGE_SIZE
+    if not offset:  # The overview and initial task list need only the first page.
+        page_items = nsmallest(_PAGE_SIZE, tasks.values(), key=rank)
+    else:
+        page_items = sorted(tasks.values(), key=rank)[offset:offset + _PAGE_SIZE]
+    if select_first and task_key is None and page_items:
+        task_key = page_items[0]["task_key"]
     detail = None
-    if selected:
+    if task_key in tasks:
+        selected = [row for row in rows if row.get("task_key") == task_key
+                    and not row.get("legacy") and row["calls"] == 1]
         selected.sort(key=lambda row: (row["timestamp"], row["id"]))
         items = [{**{field: row[field] for field in _DETAIL_FIELDS},
                   "task_kind": safe_task_kind(row.get("task_kind"))} for row in selected[:_DETAIL_LIMIT]]
         detail = {**tasks[task_key], "items": items, "truncated": len(selected) > _DETAIL_LIMIT}
     return {
-        "items": ordered[offset:offset + _PAGE_SIZE], "page": page, "page_size": _PAGE_SIZE,
+        "items": page_items, "page": page, "page_size": _PAGE_SIZE,
         "total": len(tasks), "total_pages": (len(tasks) + _PAGE_SIZE - 1) // _PAGE_SIZE, "order": order,
         "linked_calls": linked, "unlinked_calls": unlinked, "legacy_calls": legacy,
         "priced_calls": priced, "detail": detail,

@@ -65,7 +65,7 @@ const sample = {
   collection: { detail_enabled: false, detail_available: true, detail_error: "", patched_count: 4, pending: 2, dropped: 1, wrapped_methods: ["LiveProvider.text_chat", "LiveProvider.text_chat_stream"] }
 };
 const clone = value => structuredClone(value);
-function boot({ get, post, dark = true, alias = false, stored = null } = {}) {
+function boot({ get, post, ready, dark = true, alias = false, stored = null } = {}) {
   const registry = parse(), intervals = [], timers = [], gets = [], posts = [], downloads = [], store = new Map();
   if (stored !== null) store.set("astrbot_usage_stats_tab", stored);
   const byId = id => { assert.ok(registry.has(id), "unknown DOM id: " + id); return registry.get(id); };
@@ -75,7 +75,7 @@ function boot({ get, post, dark = true, alias = false, stored = null } = {}) {
   const attach = n => { n.ownerDocument = doc; n.children.forEach(attach); };
   registry.forEach(attach); doc.createElement = owned; doc.createElementNS = (_ns, tag) => owned(tag);
   doc.createTextNode = text => { const n = owned("#text"); n.textContent = text; return n; };
-  const bridge = { ready: async () => ({ isDark: dark }), apiGet: async (path, params) => { gets.push({ path, params: clone(params) }); return get ? get(path, params) : clone(sample); },
+  const bridge = { ready: ready || (async () => ({ isDark: dark })), apiGet: async (path, params) => { gets.push({ path, params: clone(params) }); return get ? get(path, params) : clone(sample); },
     apiPost: async (path, body) => { posts.push({ path, body: clone(body) }); return post ? post(path, body) : { saved: true, baseline_plugins: 3, memory_calls: 7 }; } };
   const win = { matchMedia: () => ({ matches: false, addEventListener() {} }), localStorage: { getItem: key => store.get(key) ?? null, setItem: (key, value) => store.set(key, String(value)) }, [alias ? "AstrBotPluginView" : "AstrBotPluginPage"]: bridge };
   const context = vm.createContext({ window: win, document: doc, Blob, URL: { createObjectURL: blob => { downloads.push(blob); return "blob:test"; }, revokeObjectURL() {} },
@@ -84,6 +84,54 @@ function boot({ get, post, dark = true, alias = false, stored = null } = {}) {
   return { byId, doc, gets, posts, downloads, intervals, timers, bridge, tab(name) { fire(byId(name === "stats" ? "tabs" : "subtabs"), "click", { target: byId("tab-" + name + "-btn") }); }, filter(key, value) { byId("filter-" + key).value = value; fire(byId("filter-" + key), "change"); } };
 }
 const flush = async () => { for (let i = 0; i < 30; i++) await Promise.resolve(); };
+// A delayed handshake and a delayed response produce distinct, current hints.
+{
+  let connect, finish;
+  const ui=boot({ready:()=>new Promise(resolve=>{connect=resolve;}),get:()=>new Promise(resolve=>{finish=resolve;})});
+  ui.timers.find(t=>t.delay===2500).fn();
+  assert.match(ui.byId("app-feedback").textContent,/等待 AstrBot 页面连接/);
+  assert.equal(ui.gets.length,0);connect({isDark:false});await flush();
+  assert.match(ui.byId("app-feedback").textContent,/等待数据返回/);
+  finish(clone(sample));await flush();assert.equal(ui.byId("app-feedback").hidden,true);
+}
+// A polling tick must not supersede the first slow response.
+{
+  let finish;
+  const slow=boot({get:()=>new Promise(resolve=>{finish=resolve;})});await flush();
+  slow.timers.find(t=>t.delay===2500).fn();
+  assert.match(slow.byId("app-feedback").textContent,/已发出统计请求/);
+  slow.intervals[0]();await flush();
+  assert.equal(slow.gets.length,1);
+  finish(clone(sample));await flush();
+  assert.equal(slow.byId("kpi-calls").textContent,"69");
+  assert.equal(slow.byId("app-feedback").hidden,true);
+  assert.match(slow.byId("status").getAttribute("title"),/统计和传输/);
+  slow.intervals[0]();await flush();assert.equal(slow.gets.length,2);
+  finish(clone(sample));await flush();
+}
+// Never send the entire unused catalog just to populate the overview.
+{
+  const compact=clone(sample);compact.pricing.rows.pop();compact.pricing.catalog_deferred=true;
+  const ui=boot({get:(_path,q)=>clone(q.price_scope==="used"?compact:sample)});await flush();
+  assert.equal(ui.gets[0].params.price_scope,"used");ui.tab("prices");await flush();
+  assert.equal(ui.gets.length,1);assert.equal(ui.byId("prices-body").children.length,2);
+  ui.byId("price-view").value="all";fire(ui.byId("price-view"),"change");await flush();
+  assert.equal(ui.gets.length,2);assert.equal(ui.gets[1].params.price_scope,undefined);
+  assert.match(ui.byId("prices-body").textContent,/catalog-unused/);
+  ui.byId("price-search").value="catalog-unused";fire(ui.byId("price-search"),"input");await flush();
+  assert.equal(ui.gets.length,2);assert.equal(ui.byId("prices-body").children.length,1);
+  let resolveFirst;
+  const racing=boot({get:(_path,q)=>q.price_scope?new Promise(r=>{resolveFirst=r;}):clone(sample)});
+  await flush();racing.tab("prices");racing.byId("price-view").value="all";
+  fire(racing.byId("price-view"),"change");await flush();assert.equal(racing.gets.length,1);
+  resolveFirst(compact);await flush();assert.equal(racing.gets.length,2);
+  assert.match(racing.byId("prices-body").textContent,/catalog-unused/);
+  const noCalls=clone(compact);noCalls.pricing.rows=[];noCalls.analysis.models=[];
+  const empty=boot({get:(_path,q)=>clone(q.price_scope?noCalls:sample)});await flush();
+  assert.equal(empty.gets.length,1);empty.tab("prices");await flush();
+  assert.equal(empty.gets.length,2);assert.equal(empty.byId("price-view").value,"all");
+  assert.match(empty.byId("prices-body").textContent,/catalog-unused/);
+}
 const app = boot();
 assert.equal(app.byId("dashboard").getAttribute("aria-busy"), "true");
 assert.match(app.byId("status-text").textContent, /加载/);

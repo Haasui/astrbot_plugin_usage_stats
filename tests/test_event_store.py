@@ -72,6 +72,20 @@ class EventStoreTests(unittest.TestCase):
     def dashboard(self, rows=(), query=None, now=NOW):
         return self.store.dashboard(query or {}, aggregate(rows), now=now)
 
+    def test_batch_commits_once_and_keeps_stable_ids_on_retry(self):
+        rows = [call(str(i)) for i in range(50)]
+        statements = []
+        self.store._db.set_trace_callback(statements.append)
+        self.store.append_many(rows)
+        self.assertEqual(statements.count("BEGIN IMMEDIATE"), 1)
+        self.assertEqual(statements.count("COMMIT"), 1)
+        self.store.append_many(rows)
+        self.store.append(rows[0])
+        self.assertEqual(self.dashboard(rows)["events"]["total"], 50)
+        with self.assertRaises(ValueError):
+            self.store.append_many([call("valid"), call("")])
+        self.assertEqual(self.dashboard(rows)["events"]["total"], 50)
+
     def test_uncommitted_details_do_not_consume_unrelated_legacy_history(self):
         old = call("old", tokens=usage(10, 0, 0))
         new = call("new", tokens=usage(10, 0, 0))
@@ -93,7 +107,10 @@ class EventStoreTests(unittest.TestCase):
         latest = self.store.prepare_checkpoint(published)
         self.store.finalize_checkpoint(latest)
         self.assertEqual(self.store.covered_ids(latest), {"a", "b"})
+        statements = []
+        self.store._db.set_trace_callback(statements.append)
         self.assertEqual(self.store.uncovered(latest), [])
+        self.assertFalse(any("SELECT * FROM events" in sql or "FROM prices" in sql for sql in statements))
         with self.assertRaises(ValueError):
             self.store.covered_ids(pending)
     def test_nonempty_precheckpoint_database_is_not_silently_recounted(self):
@@ -263,6 +280,30 @@ class EventStoreTests(unittest.TestCase):
         all_day = self.dashboard([old, new], {"start": "2026-11-11T00:00:00+08:00",
                                                      "end": "2026-11-12T00:00:00+08:00"})
         self.assertEqual(all_day["overview"]["calls"], 2)
+
+    def test_range_read_reconciles_whole_days_but_selects_exact_times(self):
+        rows = [call("old", DAY - 1, plugin="old"), call("before", DAY),
+                call("inside", DAY + 3600), call("after", DAY + 7200),
+                call("next", DAY + 86400, plugin="next")]
+        self.store.append_many(rows)
+        daily = aggregate([*rows, call("legacy", DAY + 100)])
+        query = {"start": "2026-11-10T17:00:00Z", "end": "2026-11-11T02:00:00+08:00"}
+        with patch.object(self.store, "_merge", wraps=self.store._merge) as merge:
+            data = self.store.dashboard(query, daily, NOW)
+        self.assertEqual([r["timestamp"] for r in merge.call_args.args[0]], [DAY + 7200, DAY + 3600, DAY])
+        self.assertEqual(data["coverage"]["detail_start"], DAY - 1)
+        self.assertEqual(data["coverage"]["excluded_legacy_calls"], 1)
+        self.assertEqual(data["options"]["plugins"], ["p"])
+        self.assertEqual([r["id"] for r in data["events"]["items"]], ["inside"])
+        self.assertEqual(self.store.export(query, daily, NOW)["total"], 1)
+        full_day = {"start": "2026-11-11T00:00:00+08:00", "end": "2026-11-12T00:00:00+08:00"}
+        with patch.object(self.store, "_merge", wraps=self.store._merge) as merge:
+            data = self.store.dashboard(full_day, daily, NOW)
+        self.assertEqual(len(merge.call_args.args[0]), 3)
+        self.assertEqual((data["overview"]["calls"], data["coverage"]["legacy_calls"]), (4, 1))
+        empty = self.store.dashboard({"days": "1"}, daily, DAY + 3 * 86400 + 1)
+        self.assertEqual(empty["coverage"]["detail_start"], DAY - 1)
+        self.assertEqual(empty["overview"]["calls"], 0)
 
     def test_half_open_boundaries_and_timezone_equivalence(self):
         rows = [call("before", DAY - 1), call("start", DAY), call("inside", DAY + 3599), call("end", DAY + 3600)]

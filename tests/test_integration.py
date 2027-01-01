@@ -42,19 +42,16 @@ def host_modules():
 class FakeEvents:
     def __init__(self):
         self.rows = []
-        self.fail_once = False
         self.cleared = False
         self.received_query = None
         self.prices = None
-    def append(self, call):
-        if self.fail_once and len(self.rows) == 1:
-            self.fail_once = False
-            raise OSError("injected write failure")
-        if call.event_id not in [row.event_id for row in self.rows]:
-            self.rows.append(call)
+    def append_many(self, calls):
+        for call in calls:
+            if call.event_id not in [row.event_id for row in self.rows]:
+                self.rows.append(call)
     def prune(self, **kwargs):
         pass
-    def dashboard(self, query, aggregates, now=None, covered_ids=None):
+    def dashboard(self, query, aggregates, now=None, covered_ids=None, budget_rules=None):
         self.received_query = query
         return {"overview": {"calls": len(self.rows)}, "coverage": {}}
     def export(self, query, aggregates, now=None, covered_ids=None):
@@ -121,14 +118,25 @@ class AssemblyTests(unittest.TestCase):
         self.assertTrue(self.plugin._flush_event_history())
         self.assertEqual(len(self.plugin._events.rows), 1)
     def test_failed_flush_retries_only_remaining_records(self):
+        from astrbot_plugin_usage_stats.event_store import EventStore
+        self.plugin._events = EventStore()
+        self.addCleanup(self.plugin._events.close)
         self.plugin.config["detail_history"] = True
-        self.record()
-        self.record()
-        self.plugin._events.fail_once = True
-        self.assertFalse(self.plugin._flush_event_history())
-        self.assertEqual(len(self.plugin._event_queue), 1)
+        for _ in range(5):
+            self.record()
+        ids = [call.event_id for call in self.plugin._event_queue]
+        db = self.plugin._events._db
+        # Fail on the second insert of batch two, after the first batch committed.
+        db.execute("CREATE TRIGGER fail_write BEFORE INSERT ON events WHEN (SELECT COUNT(*) FROM events) = 3 "
+                   "BEGIN SELECT RAISE(ABORT, 'injected failure'); END")
+        with patch.object(self.module, "_EVENT_BATCH_SIZE", 2):
+            self.assertFalse(self.plugin._flush_event_history())
+        self.assertEqual([c.event_id for c in self.plugin._event_queue], ids[2:])
+        self.assertEqual({r[0] for r in db.execute("SELECT event_id FROM events")}, set(ids[:2]))
+        db.execute("DROP TRIGGER fail_write")
         self.assertTrue(self.plugin._flush_event_history())
-        self.assertEqual(len(self.plugin._events.rows), 2)
+        self.assertEqual(self.plugin._event_queue, [])
+        self.assertEqual({r[0] for r in db.execute("SELECT event_id FROM events")}, set(ids))
         self.assertEqual(self.plugin._event_error, "")
     def test_queue_limit_is_bounded_and_reported(self):
         self.plugin.config.update(detail_history=True, detail_max_events=1)
@@ -180,6 +188,32 @@ class AssemblyTests(unittest.TestCase):
         self.assertEqual(result["http_status"], 200)
         self.assertEqual(self.plugin._events.received_query, {"plugin": "plugin", "model": "model", "result": "failed"})
         self.assertFalse(result["data"]["collection"]["detail_enabled"])
+    def test_compact_dashboard_omits_only_unused_reference_prices(self):
+        from astrbot_plugin_usage_stats.event_store import EventStore
+        db = self.plugin._events = EventStore()
+        self.addCleanup(db.close)
+        db.save_catalog([{"model": model, "input": 2, "cache_read": 1, "output": 3,
+                          "source_provider": "example"} for model in ("model", "unused", "override")])
+        db.save_prices([{"model": "override", "input": 5}])
+        self.plugin.config["detail_history"] = True
+        self.record()
+        self.enterContext(patch.object(self.module.time, "time", return_value=self.module.time.time()))
+        self.web.request.query = {"view": "dashboard", "days": "0"}
+        full = asyncio.run(self.plugin.api_stats())["data"]
+        self.web.request.query["price_scope"] = "used"
+        compact = asyncio.run(self.plugin.api_stats())["data"]
+        self.assertEqual([r["model"] for r in full["pricing"]["rows"]], ["model", "override", "unused"])
+        self.assertEqual(compact["pricing"]["rows"], full["pricing"]["rows"][:2])
+        self.assertTrue(compact["pricing"]["catalog_deferred"])
+        self.assertEqual(compact["pricing"]["available_prices"], 3)
+        self.assertEqual(compact["prices"], full["prices"])
+        self.assertEqual(compact["overview"]["priced_calls"], 1)
+        for key in ("overview", "timeline", "events", "options", "analysis", "coverage", "query"):
+            self.assertEqual(compact[key], full[key], key)
+        self.web.request.query["model"] = "model"
+        scoped = asyncio.run(self.plugin.api_stats())["data"]
+        self.assertFalse(scoped["pricing"].get("catalog_deferred"))
+
     def test_export_uses_same_query_engine(self):
         self.web.request.query = {"view": "export", "model": "model"}
         result = asyncio.run(self.plugin.api_stats())
@@ -294,7 +328,8 @@ class AssemblyTests(unittest.TestCase):
         self.plugin._data_file = Path("unused-retry-fixture.json")
         self.plugin.config["detail_history"] = True
         self.record()
-        with patch.object(engine, "append", side_effect=OSError("injected detail write failure")), patch.object(self.module.store, "save", return_value=True):
+        with patch.object(engine, "append_many", side_effect=OSError("injected detail write failure")), \
+                patch.object(self.module.store, "save", return_value=True):
             self.assertTrue(self.plugin._save())
         self.assertEqual(len(self.plugin._event_queue), 1)
         self.web.request.query = {"view": "dashboard", "days": "0"}

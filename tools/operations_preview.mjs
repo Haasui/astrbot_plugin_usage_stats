@@ -59,6 +59,9 @@ async function exercise(phase) {
   const tasksReady=()=>q("#cost-results").getAttribute("aria-busy")==="false" && q(".cost-task");
   if(phase==="overview"){
     await until(()=>q("#tabs [aria-pressed=true]") && statsReady(),"Overview not populated");
+    const resources=performance.getEntriesByType("resource").map(r=>new URL(r.name).pathname.split("/").pop());
+    check(!resources.some(file=>["operations.js","scenarios.js","archive.js","changebook.js","diagnostics.js",
+      "costs.js","operations.css","costs.css"].includes(file)),"Non-overview modules loaded on first paint");
     q("#tab-stats-btn").click();
     check(all("#tabs button").length===5 && all("#subtabs [role=tab]").length===19,"Navigation count");
     const range=q("#range");range.value="7";range.dispatchEvent(new Event("change"));

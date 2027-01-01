@@ -90,7 +90,7 @@ def cost_report(store, aggregates, covered_ids, query, now, rules):
     elif view == "tasks":
         from .task_cost import task_report
         report = task_report(rows, page=query.get("page", 1), order=query.get("order", "recent"),
-                             task_key=query.get("task_key") or None)
+                             task_key=query.get("task_key") or None, select_first=query.get("select_first") == "1")
     else:
         from .cost_insights import anomaly_report, cache_report, route_report
         if view == "anomalies":

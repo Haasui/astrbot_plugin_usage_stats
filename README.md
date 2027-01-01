@@ -2,13 +2,13 @@
 
 按插件、模型和提供方查看 AstrBot 的文本模型调用、Token 用量和估算费用。可以从一根趋势柱查到当时的请求，也可以选一条消息，比较各来源用了多少 Token、占了多少费用。
 
-**首次安装默认不采集。** 本文档对应 `1.3.1`。插件市场、[主分支](<https://github.com/Haasui/astrbot_plugin_usage_stats>)和 [GitHub Releases](<https://github.com/Haasui/astrbot_plugin_usage_stats/releases>) 的版本可能不同，请以实际安装的版本为准。
+**首次安装默认不采集。** 本文档对应 `1.3.3`。插件市场、[主分支](<https://github.com/Haasui/astrbot_plugin_usage_stats>)和 [GitHub Releases](<https://github.com/Haasui/astrbot_plugin_usage_stats/releases>) 的版本可能不同，请以实际安装的版本为准。
 
 ## 安装或升级
 
 **从 1.0.1 等旧版升级前，先正常停止 AstrBot，备份整个插件数据目录和插件配置。** 新版会升级明细库，旧版不能直接读取升级后的数据库。如需降级，请同时恢复旧插件和同一批备份。详见[备份与重置](<docs/USAGE.md#备份与重置>)。
 
-已安装 1.3.0 且页面反复报「读取失败」时，请更新到 1.3.1，正常重启 AstrBot 后重新打开页面。无需重置统计。
+从 1.3.0 至 1.3.2 更新到 1.3.3 无需迁移明细库或重置统计。如果 1.3.0 页面反复报「读取失败」，请在更新后正常重启 AstrBot，再打开页面。
 
 在 AstrBot 插件管理中搜索「用量统计」，或使用仓库地址 `https://github.com/Haasui/astrbot_plugin_usage_stats` 安装。也可以上传安装包。安装或更新后重载插件，确认版本号。
 

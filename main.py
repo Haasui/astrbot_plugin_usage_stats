@@ -48,9 +48,10 @@ from .stats import (
 )
 
 PLUGIN_NAME = "astrbot_plugin_usage_stats"
-VERSION = "1.3.1"
+VERSION = "1.3.3"
 
 STACK_DEPTH_CAP = 40
+_EVENT_BATCH_SIZE = 256
 MAX_CALL_LOG_TAIL_LINES = 5000
 MAX_CALL_LOG_READ_BYTES = 8 * 1024 * 1024
 """调用栈扫描有层数上限，避免逐调用遍历过深。"""
@@ -527,20 +528,20 @@ class UsageStatsPlugin(Star):
             return False
         completed = 0
         try:
-            for call in self._event_queue:
-                self._events.append(call)
-                completed += 1
-            del self._event_queue[:completed]
-            completed = 0
+            while completed < len(self._event_queue):
+                batch = self._event_queue[completed:completed + _EVENT_BATCH_SIZE]
+                self._events.append_many(batch)
+                completed += len(batch)
             # Do not prune uncheckpointed details; they are the crash recovery log.
             self._event_error = ""
             return True
         except Exception as exc:  # noqa: BLE001
-            if completed:
-                del self._event_queue[:completed]
             self._event_error = "详细统计写入失败，日汇总仍可用；未写入明细等待重试"
             logger.warning(f"[{PLUGIN_NAME}] 详细统计写入失败：{exc!r}")
             return False
+        finally:
+            if completed:
+                del self._event_queue[:completed]
 
     @_page_api
     async def api_prices(self):
@@ -839,6 +840,10 @@ class UsageStatsPlugin(Star):
             "budget_warn_percent": self._cfg("budget_warn_percent", 80),
         })
 
+    def _active_budget_rules(self):
+        rules = self._budget_rules()
+        return rules if rules["daily_budget_usd"] or rules["monthly_budget_usd"] else None
+
     async def _read_costs(self, query):
         if self._events is None:
             raise RuntimeError("cost storage unavailable")
@@ -852,14 +857,15 @@ class UsageStatsPlugin(Star):
                             "dropped": self._event_dropped, "retention_days": self._cfg("keep_days", 60)}
         return data
 
-    async def _budget_alerts(self, *, log=False) -> tuple[list[str], dict | None]:
+    async def _budget_alerts(self, *, log=False, report=None) -> tuple[list[str], dict | None]:
         """Return alerts and progress from the same opt-in, local budget report."""
         try:
-            rules = self._budget_rules()
-            if not (rules["daily_budget_usd"] or rules["monthly_budget_usd"]):
+            rules = self._active_budget_rules()
+            if rules is None:
                 return [], None
-            data = await self._read_costs({"view": "budget"})
-            report = data["report"]
+            if log or report is None or report["rules"] != rules:
+                data = await self._read_costs({"view": "budget"})
+                report = data["report"]
             alerts = report["alerts"]
             if log:
                 date = data["scope"]["end"][:10]
@@ -883,8 +889,8 @@ class UsageStatsPlugin(Star):
         denied = self._auth_error()
         if denied is not None:
             return denied
-        query = {k: request.query.get(k) for k in ("view", "days", "page", "order", "task_key", "plugin", "kind")
-                 if request.query.get(k) is not None}
+        fields = ("view", "days", "page", "order", "task_key", "select_first", "plugin", "kind")
+        query = {key: request.query.get(key) for key in fields if request.query.get(key) is not None}
         try:
             revision = self._settings_revision
             self._flush_event_history()
@@ -1101,7 +1107,7 @@ class UsageStatsPlugin(Star):
                 return error_response("统计存储不可用，请检查插件数据目录", status_code=503)
             query = {key: request.query.get(key) for key in (
                 "days", "start", "end", "plugin", "model", "provider", "result",
-                "group", "page", "page_size", "speed_mode",
+                "group", "page", "page_size", "speed_mode", "price_scope",
             ) if request.query.get(key) is not None}
             snapshot_time = time.time()
             aggregates = self._view_days()
@@ -1110,7 +1116,13 @@ class UsageStatsPlugin(Star):
                 if view == "export":
                     payload = await asyncio.to_thread(self._events.export, query, aggregates, snapshot_time, covered_ids)
                 else:
-                    payload = await asyncio.to_thread(self._events.dashboard, query, aggregates, snapshot_time, covered_ids)
+                    try:
+                        rules = self._active_budget_rules()
+                    except Exception:  # _budget_alerts reports settings failures without blocking stats.
+                        rules = None
+                    payload = await asyncio.to_thread(
+                        self._events.dashboard, query, aggregates, snapshot_time, covered_ids, rules,
+                    )
                     warnings = payload.setdefault("coverage", {}).setdefault("warnings", [])
                     if self._save_failures:
                         warnings.append("日汇总保存失败，未保存调用仍保留在内存中；内存可能超过配置上限。")
@@ -1119,7 +1131,9 @@ class UsageStatsPlugin(Star):
                     if self._event_dropped:
                         warnings.append(f"写入队列曾达到上限，{self._event_dropped} 条明细未保留；日汇总不受此限制影响。")
                     payload["settings"] = self._settings_snapshot()
-                    payload["budget_alerts"], payload["budget_progress"] = await self._budget_alerts()
+                    payload["budget_alerts"], payload["budget_progress"] = await self._budget_alerts(
+                        report=payload.pop("budget_report", None),
+                    )
                     payload.setdefault("pricing", {})["sync_error"] = self._price_sync_error
                     payload["collection"] = {
                         "plugin_enabled": bool(self._cfg("enabled", False)),
@@ -1242,6 +1256,8 @@ class UsageStatsPlugin(Star):
     def _view_days(self) -> dict:
         """插件 -> 天 -> 模型 -> Bucket；复用保存时的基线与待保存调用合并口径。
         """
+        if not self._calls:
+            return store.as_buckets(self._baseline)
         merged = store.merge(
             self._baseline, store.snapshot(fold_by_day_model(self._calls))
         )
